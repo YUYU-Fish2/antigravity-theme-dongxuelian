@@ -908,3 +908,408 @@ test('审计回归：React 文本节点复用清理、单数删除提示与动�
     assert.equal(caseNodes[idx].nodeValue, raw);
   });
 });
+
+test('Antigravity 2.36.0 新增词典、动态模板、属性文案、防误译保护区与同级可汉化 UI 回归验证', () => {
+  const css = buildThemeCss({ rootDir: ROOT });
+  const { baseCount, dict } = loadI18nDictionary({ rootDir: ROOT });
+  assert.ok(baseCount >= 3870, `基础词典应至少包含 3870 词条（实际 ${baseCount}）`);
+  for (const [k, v] of Object.entries(dict)) {
+    assert.notEqual(k, v, `词典禁止包含 key === value 的空操作词条：${k}`);
+  }
+
+  const page = createMockAntigravityPage({ light: true });
+  const { document, elements } = page;
+  const { stage } = elements;
+
+  const samples = [
+    ['Feeds', '动态'],
+    ['Everything here is handled. Switch back to All to see the rest of your stream.', '此处内容已全部处理完毕。切换回“全部”即可查看动态流中的其余内容。'],
+    ['Environment Variable', '环境变量'],
+    ['Network Secret', '网络密钥'],
+    ['Parse .env', '解析 .env'],
+    ['Paste .env', '粘贴 .env'],
+    ['Not available on your plan', '当前方案暂不可用'],
+    ['You have exhausted your quota on this model.', '您在该模型上的配额已耗尽。'],
+    ['Fork in New Git Worktree', '在新建 Git Worktree 中分叉'],
+    ['Reply in thread', '在线程中回复'],
+    ['Subagent worker', '子 Agent Worker'],
+    ['Non-admin', '非管理员'],
+    ['1 reply', '1 条回复'],
+    ['5 replies', '5 条回复'],
+    ['12 results', '12 条结果'],
+    ['2 hidden hosts', '2 个已隐藏主机'],
+    ['3 tasks running', '3 个任务运行中'],
+    ['— older history available', '— 存在更早历史消息'],
+    ['No settings match “', '没有设置匹配“'],
+    ['No messages matching “', '未找到匹配“'],
+    ['in loaded messages.', '的已加载消息。'],
+    ['· +3 more', '· +3 更多'],
+    ['Looks good on Design Doc — go ahead and proceed.', '关于 Design Doc 的方案没问题 —— 请继续执行。'],
+    ['An automation with the ID “daily-sync” already exists.', '已存在 ID 为“daily-sync”的自动化任务。'],
+    ['Automation error: timeout', '自动化错误：timeout'],
+    ['Run failed: exit 1', '运行失败：exit 1'],
+    ['No deliverables yet', '暂无交付物'],
+    ['No agents yet', '暂无 Agent'],
+    [
+      'Credentials expire in 2 days. Refresh credentials to keep this automation running.',
+      '凭据将在 2 days 后过期。请刷新凭据以保持此自动化任务运行。',
+    ],
+    ['Add environment variable: API_KEY', '添加环境变量：API_KEY'],
+    ['Add network secret: Stripe', '添加网络密钥：Stripe'],
+    [
+      'Environment variable "PORT" is already used by "Web" in this scope. Choose a different key or replace the existing credential.',
+      '环境变量“PORT”在此作用域已被 "Web" 使用。请更换其他键名或替换现有凭据。',
+    ],
+    [
+      'Environment variable "PATH" is reserved by the system and cannot be used. Choose a different name.',
+      '环境变量“PATH”为系统保留名称，无法使用。请更换其他名称。',
+    ],
+    ['Replace environment variable: API_KEY', '替换环境变量：API_KEY'],
+    ['Replace secret: GitHub', '替换密钥：GitHub'],
+    ['Answered: “Yes, proceed”', '已回答：“Yes, proceed”'],
+    ['Hide non-admin (4)', '隐藏非管理员 (4)'],
+    ['Reset (3 cleared)', '重置（已清理 3 项）'],
+    ['Screenshot for preview', 'preview 的截图'],
+    ['Scroll to Bottom (5 unread)', '滚动至底部（5 条未读）'],
+    ['Show all (12)', '显示全部 (12)'],
+    ['Show all (4 hidden)', '显示全部（已隐藏 4 项）'],
+    ['Show in Sidebar (3/8)', '在侧边栏中显示 (3/8)'],
+    ['Topic topic-42', '主题 topic-42'],
+    ['Topic modeling in NLP', 'Topic modeling in NLP'],
+    ['WSL: Ubuntu-24.04', 'WSL：Ubuntu-24.04'],
+    ['You reacted with 👍', '您回应了 👍'],
+    ["Couldn't load plugin configuration: timeout", '无法加载插件配置：timeout'],
+    ['No settings match “telemetry”', '没有设置匹配“telemetry”'],
+    ['No settings match telemetry', '没有设置匹配 telemetry'],
+    ['Hid Helper Agent from sidebar', '已从侧边栏隐藏 Helper Agent'],
+    ['Voice open timed out after 5000ms', '语音开启超时（5000ms）'],
+  ];
+
+  const textNodes = samples.map(([raw]) => {
+    const sp = document.createElement('span');
+    const tn = appendText(document, sp, raw);
+    stage.appendChild(sp);
+    return tn;
+  });
+
+  // 2.36.0 属性文案与动态模板
+  const imgPreviewBtn = document.createElement('button');
+  imgPreviewBtn.setAttribute('aria-label', 'View architecture.png full screen');
+  const replyThreadBtn = document.createElement('button');
+  replyThreadBtn.setAttribute('aria-label', 'Reply in thread to Alice');
+  const retryUploadBtn = document.createElement('button');
+  retryUploadBtn.setAttribute('aria-label', 'Retry uploading report.pdf');
+  const copiedLinkBtn = document.createElement('button');
+  copiedLinkBtn.setAttribute('aria-label', 'Copied link to Thread 1');
+  const copyLinkBtn = document.createElement('button');
+  copyLinkBtn.setAttribute('aria-label', 'Copy link to Thread 1');
+  const threadBadge = document.createElement('span');
+  threadBadge.setAttribute('title', 'Thread: Root discussion');
+  const uploadErrIcon = document.createElement('span');
+  uploadErrIcon.setAttribute('aria-label', 'Upload failed for video.mp4');
+  const createPluginBtn = document.createElement('button');
+  createPluginBtn.setAttribute('aria-label', 'Create plugin, weather helper');
+  const filterAgentsInput = document.createElement('input');
+  filterAgentsInput.setAttribute('placeholder', 'Filter agents…');
+  const settingsSearchInput = document.createElement('input');
+  settingsSearchInput.setAttribute('aria-label', 'Search settings');
+  const fyiBadge = document.createElement('div');
+  fyiBadge.setAttribute('title', 'Sent as a quiet FYI (delivered on next turn without waking agent)');
+  for (const el of [
+    imgPreviewBtn,
+    replyThreadBtn,
+    retryUploadBtn,
+    copiedLinkBtn,
+    copyLinkBtn,
+    threadBadge,
+    uploadErrIcon,
+    createPluginBtn,
+    filterAgentsInput,
+    settingsSearchInput,
+    fyiBadge,
+  ]) {
+    stage.appendChild(el);
+  }
+
+  // 高危防误译保护区 + 同级可汉化 UI 共存验证
+  // A. 对话气泡、@提及与远程线程引用
+  const agentWrap = document.createElement('div');
+  const agentBubble = document.createElement('div');
+  agentBubble.setAttribute('data-testid', 'agent-message-bubble');
+  const agentBubbleText = appendText(document, agentBubble, 'Settings');
+  const agentReplyBtn = document.createElement('button');
+  const agentReplyText = appendText(document, agentReplyBtn, 'Reply');
+  agentWrap.appendChild(agentBubble);
+  agentWrap.appendChild(agentReplyBtn);
+  stage.appendChild(agentWrap);
+
+  const teammateWrap = document.createElement('div');
+  const teammateContent = document.createElement('div');
+  teammateContent.setAttribute('data-testid', 'teammate-message-content');
+  const teammateText = appendText(document, teammateContent, 'Open');
+  const teammateBadge = document.createElement('span');
+  const teammateBadgeText = appendText(document, teammateBadge, '1 reply');
+  teammateWrap.appendChild(teammateContent);
+  teammateWrap.appendChild(teammateBadge);
+  stage.appendChild(teammateWrap);
+
+  const mentionOpt = document.createElement('div');
+  mentionOpt.setAttribute('data-testid', 'chat-mention-option-helper');
+  const mentionName = document.createElement('span');
+  mentionName.setAttribute('class', 'truncate');
+  const mentionNameText = appendText(document, mentionName, 'Settings');
+  const mentionRole = document.createElement('span');
+  const mentionRoleText = appendText(document, mentionRole, 'Non-admin');
+  mentionOpt.appendChild(mentionName);
+  mentionOpt.appendChild(mentionRole);
+  stage.appendChild(mentionOpt);
+
+  const refPill = document.createElement('button');
+  refPill.setAttribute('data-testid', 'session-ref-pill');
+  const refPillTitle = document.createElement('span');
+  refPillTitle.setAttribute('class', 'max-w-52 truncate');
+  const refPillTitleText = appendText(document, refPillTitle, 'Done');
+  const refPillCount = document.createElement('span');
+  const refPillCountText = appendText(document, refPillCount, '3 replies');
+  refPill.appendChild(refPillTitle);
+  refPill.appendChild(refPillCount);
+  stage.appendChild(refPill);
+
+  const hoverPopover = document.createElement('div');
+  hoverPopover.setAttribute('data-testid', 'session-ref-hover-popover');
+  const hoverHdr = document.createElement('div');
+  hoverHdr.setAttribute('class', 'border-b');
+  const hoverTitle = document.createElement('span');
+  hoverTitle.setAttribute('class', 'truncate');
+  const hoverTitleText = appendText(document, hoverTitle, 'Settings');
+  hoverHdr.appendChild(hoverTitle);
+  const hoverMsgs = document.createElement('div');
+  hoverMsgs.setAttribute('data-testid', 'session-ref-hover-messages');
+  const hoverMsgsText = appendText(document, hoverMsgs, 'Open');
+  const hoverUnavail = document.createElement('p');
+  hoverUnavail.setAttribute('data-testid', 'session-ref-hover-unavailable');
+  const hoverUnavailText = appendText(document, hoverUnavail, 'Cancel');
+  const hoverCopyBtn = document.createElement('button');
+  const hoverCopyText = appendText(document, hoverCopyBtn, 'Copy link');
+  hoverPopover.appendChild(hoverHdr);
+  hoverPopover.appendChild(hoverMsgs);
+  hoverPopover.appendChild(hoverUnavail);
+  hoverPopover.appendChild(hoverCopyBtn);
+  stage.appendChild(hoverPopover);
+
+  // B. 远程搜索报错避开 Retry 按钮
+  const remoteErr = document.createElement('div');
+  remoteErr.setAttribute('data-testid', 'agent-remote-session-search-error');
+  const remoteErrSpan = document.createElement('span');
+  remoteErrSpan.setAttribute('class', 'truncate');
+  const remoteErrText = appendText(document, remoteErrSpan, 'Settings');
+  const remoteRetryBtn = document.createElement('button');
+  const remoteRetryText = appendText(document, remoteRetryBtn, 'Retry');
+  remoteErr.appendChild(remoteErrSpan);
+  remoteErr.appendChild(remoteRetryBtn);
+  stage.appendChild(remoteErr);
+
+  // C. 凭据管理保护与同级按钮
+  const dotenvArea = document.createElement('textarea');
+  dotenvArea.setAttribute('data-testid', 'credential-dotenv-textarea');
+  dotenvArea.setAttribute('placeholder', 'Search settings');
+  stage.appendChild(dotenvArea);
+
+  const credRow = document.createElement('div');
+  credRow.setAttribute('data-testid', 'credential-row-1');
+  const credLabel = document.createElement('span');
+  credLabel.setAttribute('class', 'font-medium');
+  const credLabelText = appendText(document, credLabel, 'Settings');
+  const credScope = document.createElement('span');
+  const credScopeText = appendText(document, credScope, 'Global');
+  credRow.appendChild(credLabel);
+  credRow.appendChild(credScope);
+  stage.appendChild(credRow);
+
+  const chatCredCard = document.createElement('div');
+  chatCredCard.setAttribute('data-testid', 'chat-credential-card');
+  const chatCredTitle = document.createElement('span');
+  chatCredTitle.setAttribute('class', 'font-medium');
+  const chatCredTitleText = appendText(document, chatCredTitle, 'Default');
+  const chatCredBtn = document.createElement('button');
+  const chatCredBtnText = appendText(document, chatCredBtn, 'Configure');
+  chatCredCard.appendChild(chatCredTitle);
+  chatCredCard.appendChild(chatCredBtn);
+  stage.appendChild(chatCredCard);
+
+  const delModal = document.createElement('div');
+  delModal.setAttribute('data-testid', 'delete-credential-modal');
+  const delStrong = document.createElement('strong');
+  const delStrongText = appendText(document, delStrong, 'Settings');
+  const delNote = document.createElement('span');
+  const delNoteText = appendText(document, delNote, 'Deleted secrets cannot be recovered.');
+  delModal.appendChild(delStrong);
+  delModal.appendChild(delNote);
+  stage.appendChild(delModal);
+
+  const credBanner = document.createElement('div');
+  credBanner.setAttribute('data-testid', 'credentials-error-banner');
+  const credBannerInner = document.createElement('div');
+  const credBannerHead = document.createElement('span');
+  credBannerHead.setAttribute('class', 'font-medium');
+  const credBannerHeadText = appendText(document, credBannerHead, 'Environment error');
+  const credBannerBody = document.createElement('span');
+  const credBannerBodyText = appendText(document, credBannerBody, 'Settings');
+  credBannerInner.appendChild(credBannerHead);
+  credBannerInner.appendChild(credBannerBody);
+  credBanner.appendChild(credBannerInner);
+  stage.appendChild(credBanner);
+
+  // D. Feeds、侧栏 Agent 与投递错误
+  const feedBody = document.createElement('div');
+  feedBody.setAttribute('data-testid', 'feed-card-body');
+  const feedH3 = document.createElement('h3');
+  const feedH3Text = appendText(document, feedH3, 'Settings');
+  const feedTag = document.createElement('span');
+  const feedTagText = appendText(document, feedTag, 'Ready to review');
+  feedBody.appendChild(feedH3);
+  feedBody.appendChild(feedTag);
+  stage.appendChild(feedBody);
+
+  const feedDetails = document.createElement('aside');
+  feedDetails.setAttribute('data-testid', 'feed-details');
+  const feedHdr = document.createElement('header');
+  const feedH2 = document.createElement('h2');
+  const feedH2Text = appendText(document, feedH2, 'Open');
+  const feedParent = document.createElement('span');
+  feedParent.setAttribute('class', 'truncate');
+  const feedParentText = appendText(document, feedParent, 'Archive');
+  feedHdr.appendChild(feedH2);
+  feedHdr.appendChild(feedParent);
+  const feedOpenParentBtn = document.createElement('button');
+  const feedOpenParentText = appendText(document, feedOpenParentBtn, 'Open parent conversation');
+  feedDetails.appendChild(feedHdr);
+  feedDetails.appendChild(feedOpenParentBtn);
+  stage.appendChild(feedDetails);
+
+  const sidebarAgentItem = document.createElement('div');
+  sidebarAgentItem.setAttribute('data-testid', 'sidebar-agents-show-item');
+  const sidebarAgentName = document.createElement('span');
+  sidebarAgentName.setAttribute('class', 'truncate');
+  const sidebarAgentNameText = appendText(document, sidebarAgentName, 'Settings');
+  const sidebarAgentBadge = document.createElement('span');
+  const sidebarAgentBadgeText = appendText(document, sidebarAgentBadge, 'Non-admin');
+  sidebarAgentItem.appendChild(sidebarAgentName);
+  sidebarAgentItem.appendChild(sidebarAgentBadge);
+  stage.appendChild(sidebarAgentItem);
+
+  const deliveryErr = document.createElement('div');
+  deliveryErr.setAttribute('data-testid', 'session-card-delivery-error');
+  const deliveryErrSpan = document.createElement('span');
+  deliveryErrSpan.setAttribute('class', 'min-w-0 break-words');
+  const deliveryErrText = appendText(document, deliveryErrSpan, 'Settings');
+  const deliveryRetryBtn = document.createElement('button');
+  deliveryRetryBtn.setAttribute('data-testid', 'session-card-retry');
+  const deliveryRetryText = appendText(document, deliveryRetryBtn, 'Retry');
+  deliveryErr.appendChild(deliveryErrSpan);
+  deliveryErr.appendChild(deliveryRetryBtn);
+  stage.appendChild(deliveryErr);
+
+  const directProtected = [
+    ['span', { 'data-testid': 'session-speaker-label' }, 'Settings'],
+    ['span', { 'data-testid': 'chat-mention-chip' }, 'Open'],
+    ['span', { 'data-testid': 'session-ref-title' }, 'Done'],
+    ['span', { 'data-testid': 'session-ref-snippet' }, 'Archive'],
+    ['button', { 'data-testid': 'agent-remote-session-search-result' }, 'Settings'],
+    ['span', { 'data-testid': 'agent-remote-session-search-older-error' }, 'Retry'],
+    ['div', { 'data-testid': 'credential-host-chips' }, 'Settings'],
+    ['div', { 'data-testid': 'chat-credential-card-hosts' }, 'Open'],
+    ['div', { 'data-testid': 'credential-modal-error' }, 'Cancel'],
+    ['p', { 'data-testid': 'feed-card-latest-reply' }, 'Done'],
+    ['span', { 'data-testid': 'feed-card-now-doing' }, 'Working…'],
+    ['div', { 'data-testid': 'plugin-detail-blocked' }, 'Settings'],
+  ].map(([tag, attrs, raw]) => {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    const tn = appendText(document, el, raw);
+    stage.appendChild(el);
+    return [tn, raw];
+  });
+
+  const mediaTile = document.createElement('button');
+  mediaTile.setAttribute('data-testid', 'media-link-preview-tile');
+  const mediaTileFallback = document.createElement('span');
+  mediaTileFallback.setAttribute('class', 'truncate');
+  const mediaTileFallbackText = appendText(document, mediaTileFallback, 'Settings');
+  mediaTile.appendChild(mediaTileFallback);
+  stage.appendChild(mediaTile);
+
+  const script = buildInjectScript(css, {
+    avatar: false,
+    shift: true,
+    i18n: true,
+    i18nDict: dict,
+    version: '0.1.0',
+  });
+  page.evaluate(script);
+
+  samples.forEach(([, expected], idx) => {
+    assert.equal(textNodes[idx].nodeValue, expected);
+  });
+
+  assert.equal(imgPreviewBtn.getAttribute('aria-label'), '全屏查看 architecture.png');
+  assert.equal(replyThreadBtn.getAttribute('aria-label'), '在线程中回复 Alice');
+  assert.equal(retryUploadBtn.getAttribute('aria-label'), '重试上传 report.pdf');
+  assert.equal(copiedLinkBtn.getAttribute('aria-label'), '已复制 Thread 1 的链接');
+  assert.equal(copyLinkBtn.getAttribute('aria-label'), '复制 Thread 1 的链接');
+  assert.equal(threadBadge.getAttribute('title'), '线程：Root discussion');
+  assert.equal(uploadErrIcon.getAttribute('aria-label'), '上传 video.mp4 失败');
+  assert.equal(createPluginBtn.getAttribute('aria-label'), '创建插件，weather helper');
+  assert.equal(filterAgentsInput.getAttribute('placeholder'), '筛选 Agent…');
+  assert.equal(settingsSearchInput.getAttribute('aria-label'), '搜索设置');
+  assert.equal(fyiBadge.getAttribute('title'), '以静默 FYI 发送（将在下一轮次送达，不会唤醒 Agent）');
+
+  // 保护区与同级可汉化 UI 验证
+  assert.equal(agentBubbleText.nodeValue, 'Settings');
+  assert.equal(agentReplyText.nodeValue, '回复');
+  assert.equal(teammateText.nodeValue, 'Open');
+  assert.equal(teammateBadgeText.nodeValue, '1 条回复');
+  assert.equal(mentionNameText.nodeValue, 'Settings');
+  assert.equal(mentionRoleText.nodeValue, '非管理员');
+  assert.equal(refPillTitleText.nodeValue, 'Done');
+  assert.equal(refPillCountText.nodeValue, '3 条回复');
+  assert.equal(hoverTitleText.nodeValue, 'Settings');
+  assert.equal(hoverMsgsText.nodeValue, 'Open');
+  assert.equal(hoverUnavailText.nodeValue, 'Cancel');
+  assert.equal(hoverCopyText.nodeValue, '复制链接');
+  assert.equal(remoteErrText.nodeValue, 'Settings');
+  assert.equal(remoteRetryText.nodeValue, '重试');
+  assert.equal(dotenvArea.getAttribute('placeholder'), 'Search settings');
+  assert.equal(credLabelText.nodeValue, 'Settings');
+  assert.equal(credScopeText.nodeValue, '全局');
+  assert.equal(chatCredTitleText.nodeValue, 'Default');
+  assert.equal(chatCredBtnText.nodeValue, '配置');
+  assert.equal(delStrongText.nodeValue, 'Settings');
+  assert.equal(delNoteText.nodeValue, '已删除的密钥无法恢复。');
+  assert.equal(credBannerHeadText.nodeValue, '运行环境错误');
+  assert.equal(credBannerBodyText.nodeValue, 'Settings');
+  assert.equal(feedH3Text.nodeValue, 'Settings');
+  assert.equal(feedTagText.nodeValue, '待审阅');
+  assert.equal(feedH2Text.nodeValue, 'Open');
+  assert.equal(feedParentText.nodeValue, 'Archive');
+  assert.equal(feedOpenParentText.nodeValue, '打开父对话');
+  assert.equal(sidebarAgentNameText.nodeValue, 'Settings');
+  assert.equal(sidebarAgentBadgeText.nodeValue, '非管理员');
+  assert.equal(deliveryErrText.nodeValue, 'Settings');
+  assert.equal(deliveryRetryText.nodeValue, '重试');
+  assert.equal(mediaTileFallbackText.nodeValue, 'Settings');
+
+  directProtected.forEach(([tn, raw]) => {
+    assert.equal(tn.nodeValue, raw, `2.36.0 高危保护区域应保持原文：${raw}`);
+  });
+
+  page.evaluate(REMOVE_EXPRESSION);
+  samples.forEach(([raw], idx) => {
+    assert.equal(textNodes[idx].nodeValue, raw);
+  });
+  assert.equal(imgPreviewBtn.getAttribute('aria-label'), 'View architecture.png full screen');
+  assert.equal(copyLinkBtn.getAttribute('aria-label'), 'Copy link to Thread 1');
+  assert.equal(agentReplyText.nodeValue, 'Reply');
+  assert.equal(credBannerHeadText.nodeValue, 'Environment error');
+  assert.equal(deliveryRetryText.nodeValue, 'Retry');
+});
