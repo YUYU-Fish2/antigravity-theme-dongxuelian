@@ -155,3 +155,53 @@ test('包含 UI 舒适度优化（代码槽/AA 对比度、双层暖影、侧栏
     '缺少主页面 5 项视觉精修规则（侧栏微晕与设置托盘、文件变更卡片与审阅按钮、面包屑层次、底栏降噪、去碎框与便签引用块）',
   );
 });
+
+test('包含图片/视频预览灯箱（media-modal）顶栏避让与暖纸胶囊规则', () => {
+  const headerBlockMatch = css.match(
+    /body\.theme-light\s+\[data-testid="media-modal"\]\s+\[data-testid="media-modal-header"\]\s*\{([^}]*)\}/,
+  );
+  assert.ok(headerBlockMatch, '缺少 media-modal-header 规则块');
+  assert.ok(
+    /padding-top:\s*42px\s*!important/.test(headerBlockMatch[1]) &&
+      /padding-right:\s*16px\s*!important/.test(headerBlockMatch[1]) &&
+      /height:\s*auto\s*!important/.test(headerBlockMatch[1]) &&
+      /-webkit-app-region:\s*no-drag/.test(headerBlockMatch[1]),
+    'media-modal-header 应设置 padding-top: 42px、padding-right: 16px、height: auto 与 no-drag 避让 Windows 标题栏',
+  );
+
+  const capsuleMatch = css.match(
+    /body\.theme-light\s+\[data-testid="media-modal"\]\s+\[data-testid="media-modal-header"\]\s*>\s*div\s*\{([^}]*)\}/,
+  );
+  assert.ok(capsuleMatch, '缺少 media-modal-header > div 暖纸胶囊规则块');
+  assert.ok(
+    /border-radius:\s*9999px\s*!important/.test(capsuleMatch[1]) &&
+      /rgba\(255,\s*253,\s*248,\s*0\.94\)/.test(capsuleMatch[1]) &&
+      /var\(--glass-shadow\)/.test(capsuleMatch[1]),
+    'media-modal-header > div 应使用暖纸白圆角胶囊与 --glass-shadow',
+  );
+
+  assert.ok(
+    css.includes('[data-testid="media-modal-copy"]') &&
+      css.includes('[data-testid="media-modal-download"]') &&
+      css.includes('[data-testid="media-modal-close"]') &&
+      css.includes('color: var(--dxl-ink-primary) !important;') &&
+      css.includes('background-color: var(--dxl-hover) !important;'),
+    '缺少灯箱顶栏按钮蓝墨色与悬停覆盖规则',
+  );
+
+  const closeHoverMatch = css.match(
+    /body\.theme-light\s+\[data-testid="media-modal"\]\s+\[data-testid="media-modal-close"\]:hover\s*\{([^}]*)\}/,
+  );
+  assert.ok(closeHoverMatch, '缺少 media-modal-close:hover 规则块');
+  assert.ok(
+    /rgba\(162,\s*68,\s*87,\s*0\.12\)/.test(closeHoverMatch[1]) && /#A24457/.test(closeHoverMatch[1]),
+    'media-modal-close:hover 应使用赤陶微红反馈',
+  );
+
+  assert.ok(
+    css.includes('[data-testid="media-modal-zoom-controls"]') &&
+      css.includes('[data-testid="media-modal-previous"]') &&
+      css.includes('[data-testid="media-modal-next"]'),
+    '缺少灯箱底部缩放条与左右翻页按钮暖纸底座规则',
+  );
+});

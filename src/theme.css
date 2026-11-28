@@ -989,3 +989,104 @@ body.theme-light [data-testid="chat-mention-chip"] {
   color: var(--dxl-accent-hover) !important;
   border: 1px solid rgba(83, 107, 158, 0.18) !important;
 }
+
+/* ==========================================================================
+   7. 图片/视频预览灯箱（media-modal）顶栏避让与暖纸质感
+   ========================================================================== */
+/* 顶部工具栏下移避开 Windows 30-36px titleBarOverlay 控制按钮，并解除整条顶栏拖拽拦截与空白区点击关闭 */
+body.theme-light [data-testid="media-modal"] [data-testid="media-modal-header"] {
+  height: auto !important;
+  min-height: 52px !important;
+  padding-top: 42px !important;
+  padding-bottom: 8px !important;
+  padding-left: 16px !important;
+  padding-right: 16px !important;
+  -webkit-app-region: no-drag;
+}
+
+/* 右上角操作按钮组统一收拢为暖纸白圆角胶囊容器 */
+body.theme-light [data-testid="media-modal"] [data-testid="media-modal-header"] > div {
+  padding: 4px !important;
+  border-radius: 9999px !important;
+  background-color: rgba(255, 253, 248, 0.94) !important;
+  border: 1px solid rgba(44, 66, 104, 0.14) !important;
+  box-shadow: var(--glass-shadow) !important;
+  -webkit-app-region: no-drag;
+}
+
+/* 精准覆盖 FG(surface="card", size="md") 的 border/bg-card/text-foreground，保留 h-10 w-10 热区与圆角 */
+body.theme-light [data-testid="media-modal"] :is(
+  [data-testid="media-modal-copy"],
+  [data-testid="media-modal-download"],
+  [data-testid="media-modal-close"]
+) {
+  border-radius: 9999px !important;
+  border: 0 !important;
+  background-color: transparent !important;
+  color: var(--dxl-ink-primary) !important;
+}
+
+body.theme-light [data-testid="media-modal"] :is(
+  [data-testid="media-modal-copy"],
+  [data-testid="media-modal-download"],
+  [data-testid="media-modal-close"]
+):not(:focus-visible) {
+  box-shadow: none !important;
+}
+
+body.theme-light [data-testid="media-modal"] :is(
+  [data-testid="media-modal-copy"],
+  [data-testid="media-modal-download"]
+):hover:not(:disabled) {
+  background-color: var(--dxl-hover) !important;
+  color: var(--dxl-ink-primary) !important;
+}
+
+body.theme-light [data-testid="media-modal"] [data-testid="media-modal-close"]:hover {
+  background-color: rgba(162, 68, 87, 0.12) !important;
+  color: #A24457 !important;
+}
+
+/* 底部缩放条与左右翻页按钮统一暖纸白底座、细边框与双层暖靛蓝阴影 */
+body.theme-light [data-testid="media-modal"] [data-testid="media-modal-zoom-controls"] {
+  background-color: rgba(255, 253, 248, 0.94) !important;
+  border: 1px solid rgba(44, 66, 104, 0.14) !important;
+  box-shadow: var(--glass-shadow) !important;
+  color: var(--dxl-ink-primary) !important;
+}
+
+body.theme-light [data-testid="media-modal"] [data-testid="media-modal-zoom-controls"] :is(
+  [data-testid="media-modal-zoom-out"],
+  [data-testid="media-modal-zoom-reset"],
+  [data-testid="media-modal-zoom-in"]
+) {
+  color: var(--dxl-ink-primary) !important;
+}
+
+body.theme-light [data-testid="media-modal"] [data-testid="media-modal-zoom-controls"] :is(
+  [data-testid="media-modal-zoom-out"],
+  [data-testid="media-modal-zoom-reset"],
+  [data-testid="media-modal-zoom-in"]
+):hover:not(:disabled) {
+  background-color: var(--dxl-hover) !important;
+  color: var(--dxl-ink-primary) !important;
+}
+
+body.theme-light [data-testid="media-modal"] :is(
+  [data-testid="media-modal-previous"],
+  [data-testid="media-modal-next"]
+) {
+  background-color: rgba(255, 253, 248, 0.94) !important;
+  border: 1px solid rgba(44, 66, 104, 0.14) !important;
+  box-shadow: var(--glass-shadow) !important;
+  color: var(--dxl-ink-primary) !important;
+}
+
+body.theme-light [data-testid="media-modal"] :is(
+  [data-testid="media-modal-previous"],
+  [data-testid="media-modal-next"]
+):hover:not(:disabled) {
+  background-color: var(--dxl-hover) !important;
+  border-color: rgba(83, 107, 158, 0.28) !important;
+  color: var(--dxl-ink-primary) !important;
+}
