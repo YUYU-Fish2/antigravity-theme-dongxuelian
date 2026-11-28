@@ -38,7 +38,7 @@ export const INSTALL_STATE_FILENAME = 'install-state.json';
 export const VBS_LAUNCHER_FILENAME = 'launch-watch.vbs';
 export const DAEMON_NODE_ARGS = Object.freeze([
   '--max-semi-space-size=1',
-  '--max-old-space-size=48',
+  '--max-old-space-size=24',
 ]);
 
 function escapePsSingleQuote(value) {
@@ -925,6 +925,15 @@ export async function getInstallStatus(options = {}) {
             : '当前平台需手动传参'
       }`,
     );
+    if (plugin.launch?.agySwitch?.detected) {
+      logger.log(
+        `  - agy-switch 切号参数：${
+          plugin.launch.agySwitch.configured
+            ? `已适配 (${plugin.launch.agySwitch.configPath})`
+            : `未配置 (${plugin.launch.agySwitch.configPath})`
+        }`,
+      );
+    }
     logger.log(
       `  - 登录自动启动：${autostart.installed ? `已启用 (${autostart.method}: ${autostart.detail})` : '未安装'}`,
     );

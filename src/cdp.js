@@ -1,443 +1,145 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { createI18nController, restoreI18nDom } from './i18n.js';
-import { MiniWebSocket, httpGetJson } from './net.js';
+import { isAntigravityAppUrl } from './cdp-client.js';
+
+export {
+  CdpSession,
+  fetchBrowserWsUrl,
+  getPortFilePath,
+  isAntigravityAppUrl,
+  listPages,
+  readBrowserEndpoint,
+  readPort,
+  validatePort,
+} from './cdp-client.js';
 
 /**
- * 判断页面 URL 是否属于 Antigravity 自身界面（而非内置浏览器打开的外部网站）。
- * - Antigravity 2.x 桌面端：`https://127.0.0.1:<端口>/...`（本机回环 HTTPS）
- * - VS Code 系 Antigravity IDE：`vscode-file://vscode-app/...`
- * 该函数零外部依赖，会被 `.toString()` 序列化注入页面做二次防护。
- * @param {string} rawUrl
- * @returns {boolean}
- */
-export function isAntigravityAppUrl(rawUrl) {
-  let parsed;
-  try {
-    parsed = new URL(String(rawUrl || ''));
-  } catch {
-    return false;
-  }
-  if (parsed.protocol === 'vscode-file:') {
-    return parsed.hostname === 'vscode-app';
-  }
-  if (parsed.protocol !== 'https:') {
-    return false;
-  }
-  const host = parsed.hostname.toLowerCase();
-  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
-}
-
-/**
- * 根据操作系统与环境变量推导 Antigravity 的 `DevToolsActivePort` 路径。
- * @param {object} [options]
- * @param {NodeJS.Platform} [options.platform]
- * @param {NodeJS.ProcessEnv} [options.env]
- * @param {string} [options.home]
+ * 在编译期安全剥离注入 CSS 的注释与冗余空白，保留字符串字面量、`calc(...)` 空格与后代选择器空格。
+ * @param {string} css
  * @returns {string}
  */
-export function getPortFilePath({
-  platform = process.platform,
-  env = process.env,
-  home = homedir(),
-} = {}) {
-  if (platform === 'win32') {
-    const appData = env.APPDATA || join(home, 'AppData', 'Roaming');
-    return join(appData, 'Antigravity', 'DevToolsActivePort');
-  }
-  if (platform === 'darwin') {
-    return join(home, 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort');
-  }
-  const configHome = env.XDG_CONFIG_HOME || join(home, '.config');
-  return join(configHome, 'Antigravity', 'DevToolsActivePort');
-}
+export function compactInjectCss(css) {
+  const parts = [];
+  let i = 0;
+  let runStart = 0;
+  let pendingSpace = false;
+  let lastChar = '';
+  const len = css.length;
 
-/**
- * 校验端口号是否合法。
- * @param {number|string} value
- * @returns {number}
- */
-export function validatePort(value) {
-  const port = Number(value);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`无效的调试端口号：${value}`);
-  }
-  return port;
-}
-
-async function fetchCdpJson(url, label, { fetchImpl, timeoutMs = 2000 } = {}) {
-  if (typeof fetchImpl === 'function') {
-    // 兼容测试或调用方显式注入的 fetch 实现
-    let response;
-    try {
-      response = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
-    } catch (err) {
-      throw new Error(`无法连接本地 CDP 接口 ${url}：${err.message}`);
+  const flushRun = (end) => {
+    if (end > runStart) {
+      const chunk = css.slice(runStart, end);
+      parts.push(chunk);
+      lastChar = chunk[chunk.length - 1];
     }
-    if (!response.ok) {
-      throw new Error(`CDP ${label} 返回异常状态码：${response.status}`);
-    }
-    return response.json();
-  }
-  try {
-    return await httpGetJson(url, { timeoutMs });
-  } catch (err) {
-    throw new Error(`无法连接本地 CDP 接口 ${url}：${err.message}`);
-  }
-}
-
-/**
- * 从 `DevToolsActivePort` 文件或显式参数读取调试端口与 Browser 级 WebSocket 路径。
- * @param {string} [portFile]
- * @param {object} [options]
- * @param {number|string} [options.port]
- * @returns {{ port: number, browserWsPath: string }}
- */
-export function readBrowserEndpoint(portFile = getPortFilePath(), options = {}) {
-  if (options?.port !== undefined && options?.port !== null) {
-    return {
-      port: validatePort(options.port),
-      browserWsPath: '/devtools/browser',
-    };
-  }
-  if (!existsSync(portFile)) {
-    throw new Error(
-      `未找到 DevToolsActivePort 文件：${portFile}。请确认 Antigravity 桌面端已启动，或通过 --port <端口> 手动指定。`,
-    );
-  }
-  const raw = readFileSync(portFile, 'utf8');
-  const lines = raw.split(/\r?\n/);
-  const firstLine = lines[0]?.trim();
-  if (!firstLine) {
-    throw new Error(`DevToolsActivePort 文件为空：${portFile}`);
-  }
-  const secondLine = lines[1]?.trim() || '';
-  return {
-    port: validatePort(firstLine),
-    browserWsPath: secondLine.startsWith('/') ? secondLine : '/devtools/browser',
+    runStart = end;
   };
+
+  const emitSpaceIfNeeded = () => {
+    if (pendingSpace) {
+      if (lastChar && lastChar !== '{' && lastChar !== '}' && lastChar !== ';' && lastChar !== ',') {
+        parts.push(' ');
+        lastChar = ' ';
+      }
+      pendingSpace = false;
+    }
+  };
+
+  while (i < len) {
+    const ch = css[i];
+    if (ch === '/' && css[i + 1] === '*') {
+      flushRun(i);
+      const closeIdx = css.indexOf('*/', i + 2);
+      i = closeIdx === -1 ? len : closeIdx + 2;
+      runStart = i;
+      pendingSpace = parts.length > 0;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      flushRun(i);
+      emitSpaceIfNeeded();
+      // 借助原生 indexOf 快速跨越长 Base64 Data URI 字面量，避免逐字符扫描
+      let end = i + 1;
+      while (end < len) {
+        const qIdx = css.indexOf(ch, end);
+        if (qIdx === -1) {
+          end = len;
+          break;
+        }
+        let backslashes = 0;
+        let k = qIdx - 1;
+        while (k >= end && css[k] === '\\') {
+          backslashes += 1;
+          k -= 1;
+        }
+        end = qIdx + 1;
+        if ((backslashes & 1) === 0) {
+          break;
+        }
+      }
+      const strChunk = css.slice(i, end);
+      parts.push(strChunk);
+      lastChar = strChunk[strChunk.length - 1];
+      i = end;
+      runStart = i;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f') {
+      flushRun(i);
+      pendingSpace = parts.length > 0;
+      while (i < len) {
+        const c = css[i];
+        if (c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === '\f') {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      runStart = i;
+      continue;
+    }
+    if (ch === '{' || ch === '}' || ch === ';' || ch === ',') {
+      flushRun(i);
+      pendingSpace = false;
+      if (ch === '}' && lastChar === ';' && parts.length > 0) {
+        const tail = parts[parts.length - 1];
+        if (tail.length === 1) {
+          parts.pop();
+        } else {
+          parts[parts.length - 1] = tail.slice(0, -1);
+        }
+        const prev = parts.length > 0 ? parts[parts.length - 1] : '';
+        lastChar = prev ? prev[prev.length - 1] : '';
+      }
+      parts.push(ch);
+      lastChar = ch;
+      i += 1;
+      runStart = i;
+      continue;
+    }
+    if (pendingSpace) {
+      emitSpaceIfNeeded();
+      runStart = i;
+    }
+    i += 1;
+  }
+  flushRun(len);
+  return parts.join('');
 }
 
 /**
- * 从 `DevToolsActivePort` 文件或显式参数读取 CDP 调试端口。
- * @param {string} [portFile]
- * @param {object} [options]
- * @param {number|string} [options.port]
- * @returns {number}
+ * 剥离注入函数源码中的前导缩进、空行与独立 `//` 注释行，保留换行避免 ASI 与行尾注释冲突。
+ * @param {string} source
+ * @returns {string}
  */
-export function readPort(portFile = getPortFilePath(), options = {}) {
-  return readBrowserEndpoint(portFile, options).port;
-}
-
-/**
- * 当仅知道端口号且缺少 Browser UUID 路径时，通过 `/json/version` 查询真实 Browser WebSocket URL。
- * @param {number} port
- * @param {object} [options]
- * @param {typeof fetch} [options.fetchImpl]
- * @param {number} [options.timeoutMs]
- * @returns {Promise<string|null>}
- */
-export async function fetchBrowserWsUrl(port, { fetchImpl, timeoutMs = 2000 } = {}) {
-  const validPort = validatePort(port);
-  const info = await fetchCdpJson(
-    `http://127.0.0.1:${validPort}/json/version`,
-    '/json/version',
-    { fetchImpl, timeoutMs },
-  );
-  return typeof info?.webSocketDebuggerUrl === 'string' && info.webSocketDebuggerUrl
-    ? info.webSocketDebuggerUrl
-    : null;
-}
-
-/**
- * 查询本地 CDP `/json/list`，仅保留可注入的前端页面目标。
- * @param {number} port
- * @param {object} [options]
- * @param {typeof fetch} [options.fetchImpl]
- * @param {number} [options.timeoutMs]
- * @returns {Promise<Array<{id: string, type: string, title?: string, url?: string, webSocketDebuggerUrl: string}>>}
- */
-export async function listPages(port, { fetchImpl, timeoutMs = 2000 } = {}) {
-  const validPort = validatePort(port);
-  const url = `http://127.0.0.1:${validPort}/json/list`;
-  const list = await fetchCdpJson(url, '/json/list', { fetchImpl, timeoutMs });
-  if (!Array.isArray(list)) {
-    throw new Error('CDP /json/list 返回格式不是数组');
+export function compactInjectJs(source) {
+  const lines = String(source).split(/\r?\n/);
+  const kept = [];
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('//')) continue;
+    kept.push(trimmed);
   }
-  return list.filter((item) => {
-    if (!item || item.type !== 'page') {
-      return false;
-    }
-    if (typeof item.webSocketDebuggerUrl !== 'string' || !item.webSocketDebuggerUrl) {
-      return false;
-    }
-    // 只保留 Antigravity 自身界面，排除内置浏览器中的外部网站、about:blank、devtools 等
-    return isAntigravityAppUrl(item.url);
-  });
-}
-
-async function decodeWsData(data) {
-  if (typeof data === 'string') {
-    return data;
-  }
-  if (data instanceof ArrayBuffer) {
-    return new TextDecoder().decode(data);
-  }
-  if (ArrayBuffer.isView(data)) {
-    return new TextDecoder().decode(data);
-  }
-  if (data && typeof data.text === 'function') {
-    return data.text();
-  }
-  return String(data);
-}
-
-/**
- * 基于 Node 原生 `WebSocket` 的轻量 CDP 会话客户端，零第三方依赖。
- */
-export class CdpSession {
-  /**
-   * @param {string} wsUrl
-   * @param {object} [options]
-   * @param {typeof WebSocket} [options.WebSocketImpl]
-   * @param {number} [options.timeoutMs]
-   */
-  constructor(wsUrl, { WebSocketImpl = MiniWebSocket, timeoutMs = 5000 } = {}) {
-    if (typeof WebSocketImpl !== 'function') {
-      throw new Error('WebSocketImpl 必须是 WebSocket 构造函数');
-    }
-    this.wsUrl = wsUrl;
-    this.WebSocketImpl = WebSocketImpl;
-    this.timeoutMs = timeoutMs;
-    this.ws = null;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.listeners = new Map();
-    this.closed = false;
-  }
-
-  /**
-   * 建立 WebSocket 连接并开始监听响应与事件。
-   * @returns {Promise<this>}
-   */
-  async connect() {
-    if (this.ws && !this.closed && this.ws.readyState === 1) {
-      return this;
-    }
-    this.closed = false;
-    return new Promise((resolve, reject) => {
-      const ws = new this.WebSocketImpl(this.wsUrl);
-      this.ws = ws;
-      let settled = false;
-
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          try {
-            ws.close();
-          } catch {
-            // 忽略关闭异常
-          }
-          reject(new Error(`连接 CDP WebSocket 超时（${this.timeoutMs}ms）：${this.wsUrl}`));
-        }
-      }, this.timeoutMs);
-
-      ws.addEventListener('open', () => {
-        if (this.ws !== ws) return;
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          resolve(this);
-        }
-      });
-
-      ws.addEventListener('error', (event) => {
-        if (this.ws !== ws) return;
-        const reason = event?.message || event?.error?.message || 'WebSocket 连接失败';
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`CDP WebSocket 错误：${reason}`));
-        }
-      });
-
-      ws.addEventListener('message', (event) => {
-        if (this.ws !== ws) return;
-        void this.#handleMessage(event.data);
-      });
-
-      ws.addEventListener('close', () => {
-        if (this.ws !== ws) return;
-        this.closed = true;
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`CDP WebSocket 连接在就绪前关闭：${this.wsUrl}`));
-        }
-        for (const [id, entry] of this.pending.entries()) {
-          clearTimeout(entry.timer);
-          entry.reject(new Error(`CDP 会话已关闭（未完成请求 #${id}: ${entry.method}）`));
-        }
-        this.pending.clear();
-        this.#emit('close', {});
-      });
-    });
-  }
-
-  async #handleMessage(rawData) {
-    let payload;
-    try {
-      const text = await decodeWsData(rawData);
-      // 无人订阅 CDP 事件时直接丢弃事件帧，省去 JSON 解析开销（响应帧以 {"id" 开头）
-      if (text.startsWith('{"method"') && !this.#hasEventListeners()) {
-        return;
-      }
-      payload = JSON.parse(text);
-    } catch {
-      return;
-    }
-
-    if (payload.id !== undefined) {
-      const entry = this.pending.get(payload.id);
-      if (!entry) {
-        return;
-      }
-      this.pending.delete(payload.id);
-      clearTimeout(entry.timer);
-      if (payload.error) {
-        const msg = payload.error.message || '未知 CDP 错误';
-        const code = payload.error.code !== undefined ? ` (${payload.error.code})` : '';
-        entry.reject(new Error(`${entry.method} 失败${code}：${msg}`));
-      } else {
-        entry.resolve(payload.result ?? {});
-      }
-      return;
-    }
-
-    if (payload.method) {
-      this.#emit(payload.method, payload.params ?? {});
-      this.#emit('*', { method: payload.method, params: payload.params ?? {} });
-    }
-  }
-
-  #hasEventListeners() {
-    for (const [name, handlers] of this.listeners) {
-      if (name !== 'close' && handlers.size > 0) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  #emit(eventName, detail) {
-    const handlers = this.listeners.get(eventName);
-    if (!handlers) {
-      return;
-    }
-    for (const fn of handlers) {
-      try {
-        fn(detail);
-      } catch {
-        // 事件回调异常不影响会话主循环
-      }
-    }
-  }
-
-  /**
-   * 订阅 CDP 事件或 `close` 事件。
-   * @param {string} eventName
-   * @param {(detail: any) => void} handler
-   * @returns {() => void}
-   */
-  on(eventName, handler) {
-    if (!this.listeners.has(eventName)) {
-      this.listeners.set(eventName, new Set());
-    }
-    const set = this.listeners.get(eventName);
-    set.add(handler);
-    return () => {
-      set.delete(handler);
-    };
-  }
-
-  /**
-   * 发送 CDP 命令并等待响应。
-   * @param {string} method
-   * @param {Record<string, any>} [params]
-   * @param {number} [timeoutMs]
-   * @returns {Promise<any>}
-   */
-  send(method, params = {}, timeoutMs = this.timeoutMs) {
-    if (!this.ws || this.closed || this.ws.readyState !== 1) {
-      return Promise.reject(new Error(`CDP 会话未连接或已关闭，无法执行 ${method}`));
-    }
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP 命令超时（${timeoutMs}ms）：${method}`));
-      }, timeoutMs);
-
-      this.pending.set(id, { method, resolve, reject, timer });
-      try {
-        this.ws.send(JSON.stringify({ id, method, params }));
-      } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(err);
-      }
-    });
-  }
-
-  /**
-   * 在页面上下文执行 JS 表达式并返回序列化值。
-   * @param {string} expression
-   * @param {object} [options]
-   * @param {boolean} [options.awaitPromise]
-   * @param {boolean} [options.returnByValue]
-   * @returns {Promise<any>}
-   */
-  async evaluate(expression, { awaitPromise = true, returnByValue = true } = {}) {
-    const res = await this.send('Runtime.evaluate', {
-      expression,
-      awaitPromise,
-      returnByValue,
-    });
-    if (res?.exceptionDetails) {
-      const ex = res.exceptionDetails;
-      const detail = ex.exception?.description || ex.text || 'Runtime.evaluate 执行异常';
-      throw new Error(detail);
-    }
-    return res?.result?.value;
-  }
-
-  /**
-   * 关闭 WebSocket 连接。
-   * @returns {Promise<void>}
-   */
-  async close() {
-    if (!this.ws || this.closed || this.ws.readyState >= 3) {
-      this.closed = true;
-      return;
-    }
-    await new Promise((resolve) => {
-      const done = () => {
-        clearTimeout(timer);
-        this.closed = true;
-        resolve();
-      };
-      const timer = setTimeout(done, 400);
-      this.ws.addEventListener('close', done, { once: true });
-      if (this.ws.readyState < 2) {
-        try {
-          this.ws.close(1000, 'dxl-theme-done');
-        } catch {
-          done();
-        }
-      }
-    });
-  }
+  return kept.join('\n');
 }
 
 /**
@@ -490,7 +192,7 @@ export function buildInjectScript(
   const enableI18n = Boolean(i18n);
   const config = {
     styleId: 'dxl-antigravity-theme',
-    cssText: css,
+    cssText: compactInjectCss(css),
     avatarUri: avatar && avatarDataUri ? avatarDataUri : '',
     enableAvatar: Boolean(avatar && avatarDataUri),
     enableShift: Boolean(shift),
@@ -499,10 +201,13 @@ export function buildInjectScript(
     version: String(version || '0.1.0'),
   };
 
-  return `(() => {
-  const isAntigravityAppUrl = ${isAntigravityAppUrl.toString()};
-  // 二次防护：仅在 Antigravity 自身界面的顶层文档生效；
-  // 页面导航到外部网站或 iframe 中触发 document-start 注入时直接跳过
+  const prefix = INJECT_PREFIX;
+  const suffix = INJECT_SUFFIX;
+  return `${prefix}\nconst CFG = ${JSON.stringify(config)};\n${suffix}`;
+}
+
+const INJECT_PREFIX = compactInjectJs(`(() => {
+  const isAntigravityAppUrl = ${compactInjectJs(isAntigravityAppUrl.toString())};
   try {
     if (typeof window === 'object' && window && window.top && window.top !== window) {
       return { injected: false, skipped: 'subframe' };
@@ -518,12 +223,11 @@ export function buildInjectScript(
     !isAntigravityAppUrl(location.href)
   ) {
     return { injected: false, skipped: 'foreign-url' };
-  }
+  }`);
 
-  const CFG = ${JSON.stringify(config)};
-  const cleanupDxlDom = ${cleanupDxlDom.toString()};
-  const restoreI18nDom = ${restoreI18nDom.toString()};
-  const createI18nController = ${createI18nController.toString()};
+const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(cleanupDxlDom.toString())};
+  const restoreI18nDom = ${compactInjectJs(restoreI18nDom.toString())};
+  const createI18nController = ${compactInjectJs(createI18nController.toString())};
 
   if (typeof window.__dxlCleanup === 'function') {
     try {
@@ -535,6 +239,11 @@ export function buildInjectScript(
 
   let observer = null;
   let i18nCtrl = CFG.enableI18n ? createI18nController(CFG.i18nDict, CFG.version, restoreI18nDom) : null;
+  CFG.i18nDict = null;
+  const cssSig = CFG.version + ':' + CFG.cssText.length;
+  let cachedStage = null;
+  let cachedAvatar = null;
+  let cachedAvatarInPrimary = false;
   let rafId = 0;
   let rafPending = false;
   let mutating = false;
@@ -549,12 +258,19 @@ export function buildInjectScript(
     if (!styleEl) {
       styleEl = document.createElement('style');
       styleEl.id = CFG.styleId;
+      styleEl.textContent = CFG.cssText;
+      styleEl.setAttribute('data-dxl-css-sig', cssSig);
       parent.appendChild(styleEl);
-    } else if (document.head && styleEl.parentElement !== document.head) {
+      return;
+    }
+    if (document.head && styleEl.parentElement !== document.head) {
       document.head.appendChild(styleEl);
     }
-    if (styleEl.textContent !== CFG.cssText) {
-      styleEl.textContent = CFG.cssText;
+    if (styleEl.getAttribute('data-dxl-css-sig') !== cssSig) {
+      if (styleEl.textContent !== CFG.cssText) {
+        styleEl.textContent = CFG.cssText;
+      }
+      styleEl.setAttribute('data-dxl-css-sig', cssSig);
     }
   };
 
@@ -576,7 +292,9 @@ export function buildInjectScript(
       el.closest('.bg-sidebar') ||
       el.closest('[role="dialog"]') ||
       el.closest('[aria-modal="true"]') ||
-      el.closest('[data-testid="conversation-row-sidebar"]')
+      el.closest('[data-testid="conversation-row-sidebar"]') ||
+      el.closest('[data-testid="aux-pane-floating-composer-host"]') ||
+      el.closest('[data-side-panel-focus-scope="true"]')
     );
   };
 
@@ -653,6 +371,7 @@ export function buildInjectScript(
   const syncConversationMarkers = () => {
     const active = isLightTheme();
     const targetStage = active ? findConversationStage() : null;
+    cachedStage = targetStage;
 
     for (const el of document.querySelectorAll('[data-dxl-stage]')) {
       if (el !== targetStage) {
@@ -662,7 +381,9 @@ export function buildInjectScript(
 
     const desiredTracks = new Set();
     if (targetStage) {
-      targetStage.setAttribute('data-dxl-stage', 'conversation');
+      if (targetStage.getAttribute('data-dxl-stage') !== 'conversation') {
+        targetStage.setAttribute('data-dxl-stage', 'conversation');
+      }
       const trackHooks = targetStage.querySelectorAll(
         '[data-testid="user-input-step"], [data-testid="agent-response"], [data-testid="planner-response-text"], [data-testid="home-greeting"], #antigravity\\\\.agentSidePanelInputBox'
       );
@@ -693,26 +414,32 @@ export function buildInjectScript(
       }
     }
     for (const track of desiredTracks) {
-      if (track !== targetStage) {
+      if (track !== targetStage && track.getAttribute('data-dxl-reading-track') !== 'true') {
         track.setAttribute('data-dxl-reading-track', 'true');
       }
     }
   };
 
   const syncSidebarAvatar = () => {
-    const existingList = Array.from(document.querySelectorAll('[data-dxl-avatar="true"]'));
     if (!CFG.enableAvatar || !isLightTheme()) {
-      for (const node of existingList) {
+      cachedAvatar = null;
+      cachedAvatarInPrimary = false;
+      for (const node of document.querySelectorAll('[data-dxl-avatar="true"]')) {
         node.remove();
       }
       return;
     }
 
+    if (cachedAvatar && cachedAvatar.isConnected && cachedAvatarInPrimary && cachedAvatar.parentElement) {
+      return;
+    }
+
+    const existingList = Array.from(document.querySelectorAll('[data-dxl-avatar="true"]'));
     const appIconBtn = document.querySelector('[data-testid="app-icon-new-conversation-button"]');
-    let headerHost =
-      appIconBtn && !appIconBtn.closest('[role="dialog"]') && !appIconBtn.closest('[aria-modal="true"]')
-        ? appIconBtn
-        : null;
+    const isPrimaryHost = Boolean(
+      appIconBtn && !appIconBtn.closest('[role="dialog"]') && !appIconBtn.closest('[aria-modal="true"]'),
+    );
+    let headerHost = isPrimaryHost ? appIconBtn : null;
     if (!headerHost) {
       const sidebar =
         document.querySelector('[data-testid="sidebar-split"] .bg-sidebar.flex-col') ||
@@ -726,6 +453,8 @@ export function buildInjectScript(
       }
     }
     if (!headerHost) {
+      cachedAvatar = null;
+      cachedAvatarInPrimary = false;
       for (const node of existingList) {
         node.remove();
       }
@@ -733,6 +462,8 @@ export function buildInjectScript(
     }
 
     if (existingList.length === 1 && existingList[0].parentElement === headerHost) {
+      cachedAvatar = existingList[0];
+      cachedAvatarInPrimary = isPrimaryHost;
       return;
     }
     for (const node of existingList) {
@@ -752,6 +483,8 @@ export function buildInjectScript(
 
     badge.appendChild(img);
     headerHost.prepend(badge);
+    cachedAvatar = badge;
+    cachedAvatarInPrimary = isPrimaryHost;
   };
 
   const syncI18n = () => {
@@ -792,12 +525,43 @@ export function buildInjectScript(
     }
   };
 
+  const shouldScheduleForMutations = (mutations) => {
+    if (!Array.isArray(mutations) || mutations.length === 0) return true;
+    const stableTheme =
+      isLightTheme() &&
+      cachedStage &&
+      cachedStage.isConnected &&
+      (!CFG.enableAvatar || (cachedAvatar && cachedAvatar.isConnected));
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (!m) continue;
+      if (m.type === 'attributes') {
+        if (m.target === document.body) return true;
+        continue;
+      }
+      if (m.type === 'childList') {
+        if (
+          stableTheme &&
+          m.target &&
+          m.target.nodeType === 1 &&
+          m.target.closest &&
+          m.target.closest('[data-dxl-reading-track="true"]')
+        ) {
+          continue;
+        }
+        return true;
+      }
+      return true;
+    }
+    return false;
+  };
+
   const ensureObserver = () => {
     const target = document.body || document.documentElement;
     if (!target) return;
     if (!observer && typeof MutationObserver === 'function') {
-      observer = new MutationObserver(() => {
-        if (!mutating) {
+      observer = new MutationObserver((mutations) => {
+        if (!mutating && shouldScheduleForMutations(mutations)) {
           scheduleApply();
         }
       });
@@ -817,6 +581,9 @@ export function buildInjectScript(
     }
     rafPending = false;
     rafId = 0;
+    cachedStage = null;
+    cachedAvatar = null;
+    cachedAvatarInPrimary = false;
     if (observer) {
       observer.disconnect();
       observer = null;
@@ -862,15 +629,14 @@ export function buildInjectScript(
     hasI18n: CFG.enableI18n,
     conflicts,
   };
-})();`;
-}
+})();`);
 
 /**
  * 卸载脚本表达式：清理样式节点、观察器、舞台属性、侧边栏头像与界面汉化痕迹。
  */
-export const REMOVE_EXPRESSION = `(() => {
-  const cleanupDxlDom = ${cleanupDxlDom.toString()};
-  const restoreI18nDom = ${restoreI18nDom.toString()};
+export const REMOVE_EXPRESSION = compactInjectJs(`(() => {
+  const cleanupDxlDom = ${compactInjectJs(cleanupDxlDom.toString())};
+  const restoreI18nDom = ${compactInjectJs(restoreI18nDom.toString())};
   const removedStyle = document.getElementById('dxl-antigravity-theme') ? 1 : 0;
   const removedStage = document.querySelectorAll('[data-dxl-stage]').length;
   const removedTrack = document.querySelectorAll('[data-dxl-reading-track]').length;
@@ -896,4 +662,4 @@ export const REMOVE_EXPRESSION = `(() => {
     removedAvatar,
     removedI18nAttrs,
   };
-})();`;
+})();`);

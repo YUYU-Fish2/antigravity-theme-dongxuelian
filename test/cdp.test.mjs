@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { statSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,13 +10,15 @@ import { buildThemeCss, loadThemeAssets } from '../src/assets.js';
 import {
   REMOVE_EXPRESSION,
   buildInjectScript,
+  compactInjectCss,
+  compactInjectJs,
   getPortFilePath,
   isAntigravityAppUrl,
   listPages,
   readPort,
 } from '../src/cdp.js';
 import { MiniWebSocket } from '../src/net.js';
-import { injectOnce, parseCliArgs, prepareRuntimePayload, removeOnce, startWatch } from '../src/runner.js';
+import { getPayloadCacheScriptPath, injectOnce, parseCliArgs, prepareRuntimePayload, removeOnce, startWatch } from '../src/runner.js';
 import { startMockCdpServer } from './helpers/mock-cdp.mjs';
 import { createMockAntigravityPage } from './helpers/mock-dom.mjs';
 
@@ -969,6 +971,234 @@ test('prepareRuntimePayload 预编译指纹缓存命中、配置变更失效与�
     assert.equal(srcChanged.fromCache, false);
     assert.match(srcChanged.script, /新建会话缓存失效/);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('findConversationStage 排除 2.36.0 aux-pane-floating-composer-host 悬浮输入区，防止误标舞台', () => {
+  const page = createMockAntigravityPage({ light: true });
+  const { document, elements } = page;
+  document.getElementById('root')?.remove();
+  const root = document.createElement('div');
+  root.id = 'root';
+  elements.body.appendChild(root);
+
+  const sheet = document.createElement('div');
+  sheet.setAttribute('class', 'agy-sheet');
+  const floatingHost = document.createElement('div');
+  floatingHost.setAttribute('data-testid', 'aux-pane-floating-composer-host');
+  const floatingBox = document.createElement('div');
+  floatingBox.id = 'antigravity.agentSidePanelInputBox';
+  const sendBtn = document.createElement('button');
+  sendBtn.setAttribute('data-testid', 'send-button');
+  floatingBox.appendChild(sendBtn);
+  floatingHost.appendChild(floatingBox);
+  sheet.appendChild(floatingHost);
+  root.appendChild(sheet);
+
+  const css = buildThemeCss({ rootDir: ROOT });
+  const script = buildInjectScript(css, { avatar: false, shift: true, i18n: false, version: '0.1.0' });
+  const res = page.evaluate(script);
+  assert.equal(res.injected, true);
+  assert.equal(res.hasStage, false, '仅有悬浮输入框时不应误标任何对话舞台');
+  assert.equal(floatingHost.getAttribute('data-dxl-stage'), null);
+  assert.equal(sheet.getAttribute('data-dxl-stage'), null);
+});
+
+test('低占用优化：双文件预编译缓存(<4KB元数据)、零 Page.enable 与流式输出跳过全量重扫', async () => {
+  // 1. 双文件预编译缓存 + 兼容旧单文件格式
+  const dir = mkdtempSync(join(tmpdir(), 'dxl-lean-cache-'));
+  const tempRoot = join(dir, 'repo');
+  const cacheFile = join(dir, 'payload-cache.json');
+  const scriptCacheFile = getPayloadCacheScriptPath(cacheFile);
+  mkdirSync(join(tempRoot, 'assets', 'characters', 'web'), { recursive: true });
+  mkdirSync(join(tempRoot, 'assets', 'scenes', 'web'), { recursive: true });
+  mkdirSync(join(tempRoot, 'assets', 'textures', 'web'), { recursive: true });
+  mkdirSync(join(tempRoot, 'assets', 'i18n'), { recursive: true });
+  mkdirSync(join(tempRoot, 'src'), { recursive: true });
+  cpSync(new URL('../assets/characters/web/avatar.webp', import.meta.url), join(tempRoot, 'assets', 'characters', 'web', 'avatar.webp'));
+  cpSync(new URL('../assets/scenes/web/reading.webp', import.meta.url), join(tempRoot, 'assets', 'scenes', 'web', 'reading.webp'));
+  cpSync(new URL('../assets/textures/web/paper.webp', import.meta.url), join(tempRoot, 'assets', 'textures', 'web', 'paper.webp'));
+  cpSync(new URL('../src/theme.css', import.meta.url), join(tempRoot, 'src', 'theme.css'));
+  writeFileSync(join(tempRoot, 'package.json'), JSON.stringify({ version: '0.1.0' }), 'utf8');
+  writeFileSync(join(tempRoot, 'assets', 'i18n', 'zh-CN.json'), JSON.stringify({ 'New Conversation': '新建对话' }), 'utf8');
+
+  try {
+    const first = prepareRuntimePayload({ rootDir: tempRoot, cacheFile });
+    assert.equal(first.fromCache, false);
+    assert.equal(existsSync(cacheFile), true);
+    assert.equal(existsSync(scriptCacheFile), true);
+    assert.ok(statSync(cacheFile).size < 4096, 'payload-cache.json 元数据体积应小于 4KB');
+    const second = prepareRuntimePayload({ rootDir: tempRoot, cacheFile });
+    assert.equal(second.fromCache, true);
+    assert.equal(second.script, first.script);
+
+    // 2. injectOnce 不发送 Page.enable 且仍注册 Page.addScriptToEvaluateOnNewDocument
+    const server = await startMockCdpServer();
+    server.addPage({ id: 'p-lean', title: 'Antigravity', url: 'https://127.0.0.1:443/app' });
+    try {
+      await injectOnce({ port: server.port, rootDir: tempRoot, logger: { log: () => {}, warn: () => {}, error: () => {} } });
+      const state = server.getPageState('p-lean');
+      assert.equal(
+        state.commands.some((c) => c.method === 'Page.enable'),
+        false,
+        '注入会话不应发送多余 Page.enable 唤醒事件流',
+      );
+      assert.equal(
+        state.commands.some((c) => c.method === 'Page.addScriptToEvaluateOnNewDocument'),
+        true,
+      );
+    } finally {
+      await server.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. 渲染进程流式 childList（在 reading-track 内）与非 body class 变更不触发全量重扫，body 深浅切换照常响应
+  const page = createMockAntigravityPage({ light: true });
+  const assets = loadThemeAssets(ROOT);
+  const css = buildThemeCss({ rootDir: ROOT, assets });
+  const script = buildInjectScript(css, {
+    avatarDataUri: assets.avatar.dataUri,
+    avatar: true,
+    shift: true,
+    i18n: false,
+    version: '0.1.0',
+  });
+  page.evaluate(script);
+
+  const layoutObs = page.observers[0];
+  let qsaCalls = 0;
+  const origQsa = page.document.querySelectorAll;
+  page.document.querySelectorAll = (...args) => {
+    qsaCalls += 1;
+    return origQsa(...args);
+  };
+
+  // 流式输出只在 replyTrack 内新增文本/span，不应重扫 stage/avatar
+  const streamBubble = page.document.createElement('span');
+  page.elements.replyTrack.appendChild(streamBubble);
+  layoutObs.cb([{ type: 'childList', target: streamBubble }]);
+  layoutObs.cb([{ type: 'attributes', target: page.elements.replyTrack }]);
+  assert.equal(qsaCalls, 0, '气泡流式子节点与普通元素 class 抖动不应触发全量 querySelectorAll 重扫');
+
+  // body 切换深色模式必须正常响应并清理 stage/avatar
+  page.elements.body.classList.remove('theme-light');
+  page.elements.body.classList.add('theme-dark');
+  layoutObs.cb([{ type: 'attributes', target: page.elements.body }]);
+  assert.ok(qsaCalls > 0);
+  assert.equal(page.elements.stage.getAttribute('data-dxl-stage'), null);
+  assert.equal(page.document.querySelectorAll('[data-dxl-avatar="true"]').length, 0);
+});
+
+test('启动提速优化：startWatch 解耦首屏注入与新文档预注册、单次热缓存校验及编译期 CSS/JS 压缩', async () => {
+  // 1. 编译期 CSS 与 JS 压缩：剥离注释和冗余空白，同时保留字符串、calc() 空格与后代选择器空格
+  const rawCss = [
+    '/* 块注释不应保留 */',
+    'html:has(> body.theme-light) :is(.foo, .bar) {',
+    '  right: calc(47cqi - 800px) !important;',
+    '  background-image: url("data:image/webp;base64,AAA/*keep*/BBB");',
+    '}',
+  ].join('\n');
+  const compactedCss = compactInjectCss(rawCss);
+  assert.equal(compactedCss.includes('块注释不应保留'), false);
+  assert.ok(compactedCss.includes('html:has(> body.theme-light) :is(.foo,.bar){'));
+  assert.ok(compactedCss.includes('calc(47cqi - 800px) !important'));
+  assert.ok(compactedCss.includes('url("data:image/webp;base64,AAA/*keep*/BBB")'));
+
+  const rawJs = [
+    'function demo() {',
+    '  // 独立注释行应剥离',
+    '  const url = "https://127.0.0.1:443/app";',
+    '  return url;',
+    '}',
+  ].join('\n');
+  const compactedJs = compactInjectJs(rawJs);
+  assert.equal(compactedJs.includes('独立注释行应剥离'), false);
+  assert.ok(compactedJs.includes('const url = "https://127.0.0.1:443/app";'));
+
+  const assets = loadThemeAssets(ROOT);
+  const fullCss = buildThemeCss({ rootDir: ROOT, assets });
+  const compiledScript = buildInjectScript(fullCss, {
+    avatarDataUri: assets.avatar.dataUri,
+    avatar: true,
+    shift: true,
+    i18n: false,
+    version: '0.1.0',
+  });
+  assert.ok(
+    compiledScript.length < fullCss.length + assets.avatar.dataUri.length + 80_000,
+    `编译后注入脚本应保持紧凑体量（实际 ${compiledScript.length} B）`,
+  );
+
+  // 2. startWatch 首屏 Runtime.evaluate 完成后立即返回，不阻塞在慢速 Page.addScriptToEvaluateOnNewDocument 上；
+  // 且 reinjectNow() 会等待未完成注册的 identifier 并清理替换，避免叠加残留
+  const domMap = new Map();
+  const server = await startMockCdpServer({
+    onEvaluate: (pageState, expression) => {
+      if (!domMap.has(pageState.id)) {
+        domMap.set(pageState.id, createMockAntigravityPage({ light: true }));
+      }
+      return domMap.get(pageState.id).evaluate(expression);
+    },
+  });
+  server.addPage({ id: 'boot-fast-win', title: 'Antigravity Boot' });
+
+  class DelayedNewDocWebSocket extends MiniWebSocket {
+    send(data) {
+      if (typeof data === 'string' && data.includes('"Page.addScriptToEvaluateOnNewDocument"')) {
+        setTimeout(() => {
+          if (this.readyState === 1) {
+            super.send(data);
+          }
+        }, 120);
+        return;
+      }
+      super.send(data);
+    }
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'dxl-boot-opt-'));
+  const portFile = join(dir, 'DevToolsActivePort');
+  const pidFile = join(dir, '.watch.pid');
+  const cacheFile = join(dir, 'payload-cache.json');
+  writeFileSync(portFile, `${server.port}\n`, 'utf8');
+
+  try {
+    // 预热双文件热缓存
+    const warm = prepareRuntimePayload({ rootDir: ROOT, i18n: false, cacheFile });
+    assert.equal(warm.fromCache, false);
+
+    const t0 = Date.now();
+    const watcher = await startWatch({
+      rootDir: ROOT,
+      portFile,
+      pidFile,
+      payloadCacheFile: cacheFile,
+      watchCoreAssets: false,
+      i18n: false,
+      WebSocketImpl: DelayedNewDocWebSocket,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    const elapsedMs = Date.now() - t0;
+    try {
+      assert.equal(watcher.getAttachedCount(), 1, '首屏 evaluate 完成后应立即挂载页面');
+      assert.ok(elapsedMs < 110, `startWatch 不应等待 120ms 的新文档预注册延迟（实测 ${elapsedMs}ms）`);
+
+      // 立即触发热更新：必须等待首轮异步注册完成并移除旧 scriptId，再注册新脚本
+      const reloaded = await watcher.reinjectNow();
+      assert.equal(reloaded, 1);
+      assert.equal(
+        server.getPageState('boot-fast-win').docScripts.size,
+        1,
+        '延迟注册竞态下热重载后仍应仅保留 1 份新文档脚本',
+      );
+    } finally {
+      await watcher.stop();
+    }
+  } finally {
+    await server.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

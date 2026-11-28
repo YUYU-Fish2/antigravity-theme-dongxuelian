@@ -85,7 +85,8 @@
 2. 安装器会自动完成：
    - 将冬雪莲插件安装至 `~/.gemini/config/plugins/antigravity-theme-dongxuelian`（含 `plugin.json`、`sidecars/theme/sidecar.json` 与 `sidecars/theme/main.mjs` 入口），并在 `~/.gemini/config/config.json` 中启用插件；
    - 自动检测并仅按需追加桌面 / 开始菜单快捷方式（Windows `.lnk`）或 Linux `.desktop` 启动器中的 `--remote-debugging-port=0 --remote-debugging-address=127.0.0.1`（若安装器更新/外部覆盖抹掉这些参数，Sidecar 启动或被唤醒时会自动自愈补回）；
-   - 记录「仅由本插件新增的参数」至 `launch-state.json`，卸载时不会误删其他插件（如 `Antigrative Dashboard`）已配置的启动参数。
+   - 若本机同时使用 **`agy-switch`** 自动切号，安装器与 Sidecar 会自动检测 `~/.antigravity_tools/gui_config.json`（支持 `ABV_DATA_DIR`）并为其中的 `antigravity_args` 写入并守护本地调试参数，确保自动切号重启客户端后不掉主题；
+   - 记录「仅由本插件新增的参数」至 `launch-state.json`，卸载时不会误删其他插件（如 `Antigrative Dashboard`）或 `agy-switch` 原有的启动参数。
 3. 首次安装后，**完全退出一次 Antigravity，再从桌面/开始菜单快捷方式重新打开**即可立即生效；此后每次启动或升级 Antigravity 都会由客户端自动拉起并注入，**无需因为客户端更新而重新安装**。
    - **完整卸载插件**：双击 [`uninstall-plugin.bat`](uninstall-plugin.bat) 或执行 `npm run uninstall-plugin`（自动关闭配置、清除插件目录、安全还原仅由本插件添加的调试参数并清理已注入页面）。
 
@@ -244,6 +245,8 @@ Google Antigravity 桌面端目前未提供可改写主聊天区域与左侧边�
 <summary><strong>3. 退出登录 / 切换账号后为什么会短暂闪回原界面？</strong></summary>
 
 Antigravity 在退出登录或切换账号时会在内部销毁旧窗口并新建新的 `WebContents` 页面。由于本项目不改写安装包的 `app.asar`，需要由后台守护进程接收到 CDP `Target` 事件推送后立即连接新页面并重新注入，瞬间闪烁属于正常现象。
+
+若使用 **`agy-switch`** 自动切号工具重启客户端，重新执行一次 `npm run install-plugin`（或双击 `install-plugin.bat`），工具会自动在 `~/.antigravity_tools/gui_config.json` 的 `antigravity_args` 中写入并守护回环调试参数，切号重开后也会自动重新注入（卸载时精准还原）。
 
 </details>
 

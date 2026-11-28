@@ -18,6 +18,7 @@ import {
   removeDesktopLaunchConfig,
 } from './launch.js';
 import {
+  getPayloadCacheScriptPath,
   isProcessAlive,
   prepareRuntimePayload,
   readLiveWatcherPid,
@@ -34,12 +35,14 @@ export const PLUGIN_DISPLAY_NAME = '冬雪莲主题 (Dongxuelian Theme)';
 
 const BUNDLED_SRC_FILES = Object.freeze([
   'assets.js',
+  'cdp-client.js',
   'cdp.js',
   'i18n.js',
   'launch.js',
   'net.js',
   'runner.js',
   'theme.css',
+  'watch.js',
 ]);
 
 const BUNDLED_ASSET_FILES = Object.freeze([
@@ -131,7 +134,7 @@ export function buildPluginLogoSvg() {
 export function buildSidecarManifest() {
   return {
     command: 'node',
-    args: ['--max-semi-space-size=8', '--max-old-space-size=48', 'main.mjs'],
+    args: ['--max-semi-space-size=1', '--max-old-space-size=24', 'main.mjs'],
     restart_policy: 'always',
     display_name: '冬雪莲主题',
     description: '由 Antigravity 宿主托管生命周期并零轮询注入暖纸白浅色主题与简体中文汉化',
@@ -171,30 +174,71 @@ export function buildPluginPanelHtml() {
     .panel { padding: 14px; }
     .card {
       background: var(--card, #FFFDF8);
-      border: 1px solid rgba(83, 107, 158, 0.22);
-      border-radius: 10px;
-      padding: 12px 14px;
+      border: 1px solid var(--border, rgba(44, 66, 104, 0.15));
+      border-radius: 12px;
+      padding: 13px 14px;
       margin-bottom: 12px;
+      box-shadow: 0 2px 10px rgba(44, 66, 104, 0.05);
     }
     h1 { font-size: 15px; margin: 0 0 6px; }
     .muted { color: var(--muted-foreground, #5C6578); font-size: 12px; margin: 0; }
     .badge {
-      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 2px 9px; border-radius: 999px;
       font-size: 11px; font-weight: 600;
-      background: rgba(83, 107, 158, 0.14); color: var(--primary, #435882);
+      background: rgba(83, 107, 158, 0.12);
+      color: var(--link, #435882);
       margin-bottom: 8px;
     }
+    .badge::before {
+      content: ""; width: 6px; height: 6px; border-radius: 50%;
+      background: currentColor; opacity: 0.85;
+    }
+    .badge[data-state="active"] { background: rgba(54, 107, 81, 0.12); color: #366B51; }
+    .badge[data-state="waiting"] { background: rgba(176, 125, 58, 0.14); color: #8C6126; }
     label.row {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 6px 0; cursor: pointer;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 8px 4px; margin: 0 -4px; border-radius: 7px; cursor: pointer;
+      transition: background-color 140ms ease;
     }
-    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+    label.row + label.row { border-top: 1px dashed rgba(44, 66, 104, 0.12); }
+    label.row:hover { background: rgba(44, 66, 104, 0.045); }
+    label.row input[type="checkbox"] {
+      appearance: none; -webkit-appearance: none;
+      position: relative; width: 32px; height: 18px; flex-shrink: 0;
+      border-radius: 999px; margin: 0; cursor: pointer;
+      background: rgba(44, 66, 104, 0.18);
+      border: 1px solid rgba(44, 66, 104, 0.14);
+      transition: background-color 160ms ease, border-color 160ms ease;
+    }
+    label.row input[type="checkbox"]::after {
+      content: ""; position: absolute; top: 2px; left: 2px;
+      width: 12px; height: 12px; border-radius: 50%;
+      background: #FFFDF8; box-shadow: 0 1px 2px rgba(44, 66, 104, 0.25);
+      transition: transform 160ms ease;
+    }
+    label.row input[type="checkbox"]:checked {
+      background: var(--primary, #536B9E); border-color: var(--primary, #536B9E);
+    }
+    label.row input[type="checkbox"]:checked::after { transform: translateX(14px); }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
     button {
-      border: 1px solid rgba(83, 107, 158, 0.3);
-      background: var(--primary, #536B9E); color: #FFFDF8;
-      border-radius: 7px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+      border: 1px solid rgba(83, 107, 158, 0.32);
+      background: var(--primary, #536B9E);
+      color: var(--primary-foreground, #FFFDF8);
+      border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+      transition: background-color 140ms ease, transform 80ms ease, box-shadow 140ms ease;
     }
-    button.secondary { background: transparent; color: inherit; }
+    button:hover { filter: brightness(0.94); }
+    button.secondary {
+      background: transparent; color: inherit;
+      border-color: rgba(44, 66, 104, 0.20);
+    }
+    button.secondary:hover { filter: none; background: rgba(44, 66, 104, 0.06); }
+    :is(button, input):focus-visible {
+      outline: none;
+      box-shadow: 0 0 0 3px rgba(83, 107, 158, 0.24);
+    }
   </style>
 </head>
 <body>
@@ -210,7 +254,7 @@ export function buildPluginPanelHtml() {
     <label class="row"><span>全界面简体中文汉化</span><input id="opt-i18n" type="checkbox" /></label>
     <div class="actions">
       <button id="btn-reinject" type="button">立即重新注入</button>
-      <button id="btn-repair" type="button" class="secondary">自检快捷方式参数</button>
+      <button id="btn-repair" type="button" class="secondary">自检启动参数</button>
     </div>
   </div>
   </main>
@@ -222,9 +266,13 @@ export function buildPluginPanelHtml() {
 
     function render(data) {
       const s = data.status || {};
+      badgeEl.dataset.state = s.state || 'waiting';
       badgeEl.textContent = s.state === 'active' ? ('运行中 · 已挂载 ' + (s.attachedCount || 0) + ' 个窗口') : (s.state === 'disabled' ? '已停用' : '等待窗口或调试端口');
       const launchText = s.launchConfigured ? '快捷方式参数正常' : '快捷方式未配置（点击自检可修复）';
-      summaryEl.textContent = (s.message || '') + (s.message ? ' ｜ ' : '') + launchText;
+      const agySwitchText = s.agySwitchDetected
+        ? (' ｜ ' + (s.agySwitchConfigured ? 'agy-switch 已适配' : 'agy-switch 未配置（点击自检可修复）'))
+        : '';
+      summaryEl.textContent = (s.message || '') + (s.message ? ' ｜ ' : '') + launchText + agySwitchText;
       for (const k of opts) {
         const el = document.getElementById('opt-' + k);
         if (el && data.settings) el.checked = data.settings[k] !== false;
@@ -269,14 +317,13 @@ export function buildPluginPanelHtml() {
  */
 export function buildSidecarEntrySource() {
   return `import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getPortFilePath } from '../../src/cdp.js';
-import { ensureDesktopLaunchConfig, inspectDesktopLaunch } from '../../src/launch.js';
-import { createDaemonLogger, removeOnce, startWatch, unlinkPidFileIfOwned } from '../../src/runner.js';
+import { getPortFilePath } from '../../src/cdp-client.js';
+import { createDaemonLogger, startWatch, unlinkPidFileIfOwned } from '../../src/watch.js';
 
 const PLUGIN_ID = '${PLUGIN_ID}';
 const SIDECAR_DIR = dirname(fileURLToPath(import.meta.url));
@@ -294,6 +341,13 @@ const SIDECAR_PID_FILE = join(DATA_DIR, '.sidecar.pid');
 const PAYLOAD_CACHE_FILE = join(DATA_DIR, 'payload-cache.json');
 const LOG_FILE = join(DATA_DIR, 'sidecar.log');
 const PANEL_HTML_PATH = join(SIDECAR_DIR, 'panel.html');
+const envDataDir = typeof process.env.ABV_DATA_DIR === 'string' ? process.env.ABV_DATA_DIR.trim() : '';
+const AGY_SWITCH_CONFIG_FILE = envDataDir
+  ? join(envDataDir, 'gui_config.json')
+  : join(HOME, '.antigravity_tools', 'gui_config.json');
+
+let launchModPromise = null;
+const loadLaunch = () => (launchModPromise ??= import('../../src/launch.js'));
 
 mkdirSync(DATA_DIR, { recursive: true });
 try { writeFileSync(SIDECAR_PID_FILE, \`\${process.pid}\\n\`, 'utf8'); } catch {}
@@ -317,9 +371,20 @@ function readJson(filePath, fallback = {}) {
 
 function atomicJson(filePath, value) {
   mkdirSync(dirname(filePath), { recursive: true });
+  const body = \`\${JSON.stringify(value, null, 2)}\\n\`;
   const tmp = \`\${filePath}.\${process.pid}.tmp\`;
-  writeFileSync(tmp, \`\${JSON.stringify(value, null, 2)}\\n\`, 'utf8');
-  renameSync(tmp, filePath);
+  writeFileSync(tmp, body, 'utf8');
+  try {
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch {}
+    // Windows 下并发读取可能触发 renameSync EPERM/EBUSY，退回直接覆写确保状态落盘
+    if (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES') {
+      writeFileSync(filePath, body, 'utf8');
+      return;
+    }
+    throw err;
+  }
 }
 
 function readPluginEnabled() {
@@ -358,6 +423,8 @@ let currentState = {
   state: 'waiting',
   attachedCount: 0,
   launchConfigured: false,
+  agySwitchDetected: false,
+  agySwitchConfigured: true,
   message: '正在初始化',
   checkedAt: new Date().toISOString(),
 };
@@ -375,16 +442,28 @@ let lastRepairAt = 0;
 let repairInFlight = null;
 async function repairShortcuts(force = false) {
   if (repairInFlight) return repairInFlight;
+  const { ensureDesktopLaunchConfig, inspectDesktopLaunch } = await loadLaunch();
+  if (repairInFlight) return repairInFlight;
   if (!force && Date.now() - lastRepairAt < 60000) {
     const inspected = inspectDesktopLaunch({ home: HOME });
-    writeStatus({ launchConfigured: Boolean(inspected.configured) });
+    writeStatus({
+      launchConfigured: Boolean(inspected.configured),
+      agySwitchDetected: Boolean(inspected.agySwitch?.detected),
+      agySwitchConfigured: inspected.agySwitch?.configured !== false,
+    });
     return inspected;
   }
   lastRepairAt = Date.now();
   repairInFlight = ensureDesktopLaunchConfig({ home: HOME, stateFile: LAUNCH_STATE_FILE })
     .then((res) => {
-      writeStatus({ launchConfigured: Boolean(res.configured) });
-      if (res.repaired) {
+      writeStatus({
+        launchConfigured: Boolean(res.configured),
+        agySwitchDetected: Boolean(res.agySwitch?.detected),
+        agySwitchConfigured: res.agySwitch?.configured !== false,
+      });
+      if (res.agySwitch?.repaired) {
+        logger.log('[冬雪莲] 已自动为 agy-switch 补全 Antigravity 调试启动参数（自动切号重启将保留主题）。');
+      } else if (res.repaired) {
         logger.log('[冬雪莲] 已自动修复 Antigravity 快捷方式调试参数，重启客户端后即可连接。');
       }
       return res;
@@ -419,6 +498,7 @@ async function syncController() {
   }
 
   if (!enabled) {
+    const { removeOnce } = await import('../../src/runner.js');
     await removeOnce({
       rootDir,
       port: settings.port,
@@ -437,6 +517,7 @@ async function syncController() {
     portFile: getPortFilePath({ home: HOME }),
     pidFile: PID_FILE,
     payloadCacheFile: PAYLOAD_CACHE_FILE,
+    watchCoreAssets: rootDir !== PLUGIN_ROOT,
     avatar: settings.avatar,
     shift: settings.shift,
     i18n: settings.i18n,
@@ -488,6 +569,34 @@ const watchTargetFile = (filePath) => {
 
 watchTargetFile(CONFIG_FILE);
 watchTargetFile(SETTINGS_FILE);
+
+let agySwitchTimer = null;
+const watchAgySwitchConfig = () => {
+  const dir = dirname(AGY_SWITCH_CONFIG_FILE);
+  const base = basename(AGY_SWITCH_CONFIG_FILE);
+  if (!existsSync(dir)) return;
+  try {
+    const w = watch(dir, (_evt, filename) => {
+      if (stopping || (filename && basename(String(filename)) !== base)) return;
+      clearTimeout(agySwitchTimer);
+      agySwitchTimer = setTimeout(async () => {
+        agySwitchTimer = null;
+        if (stopping || !readPluginEnabled()) return;
+        try {
+          const { inspectAgySwitchLaunch } = await loadLaunch();
+          if (stopping || !readPluginEnabled()) return;
+          const inspected = inspectAgySwitchLaunch({ home: HOME });
+          if (inspected.detected && !inspected.configured) {
+            void repairShortcuts(true);
+          }
+        } catch {}
+      }, 200);
+    });
+    w.on?.('error', () => {});
+    watchers.push(w);
+  } catch {}
+};
+watchAgySwitchConfig();
 
 async function startWebUiServer() {
   const portStr = process.env.ANTIGRAVITY_SIDECAR_WEB_PORT;
@@ -671,6 +780,8 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   stopping = true;
+  clearTimeout(agySwitchTimer);
+  agySwitchTimer = null;
   for (const w of watchers) {
     try { w.close(); } catch {}
   }
@@ -830,6 +941,11 @@ export async function installPlugin(options = {}) {
   logger.log(
     `  - 快捷方式自愈：${launch.configured ? `已就绪（${launch.entrypoints.length} 个入口已带回环调试参数）` : '未检测到支持自动修改的桌面快捷方式'}`,
   );
+  if (launch.agySwitch?.detected) {
+    logger.log(
+      `  - agy-switch 切号适配：${launch.agySwitch.configured ? `已就绪（${launch.agySwitch.configPath}）` : `未配置（请检查 ${launch.agySwitch.configPath} 是否可读）`}`,
+    );
+  }
   if (appPatch.patched) {
     logger.log(
       '  - 提示：检测到客户端 app.asar 当前已有直注补丁，插件可与之共存；也可退出客户端后运行 npm run unpatch-app 还原原版安装包。',
@@ -918,19 +1034,22 @@ export async function uninstallPlugin(options = {}) {
   unlinkQuietly(paths.pidFile);
   unlinkQuietly(paths.sidecarPidFile);
   unlinkQuietly(paths.payloadCacheFile);
+  unlinkQuietly(getPayloadCacheScriptPath(paths.payloadCacheFile));
   unlinkQuietly(`${paths.pidFile}.lock`);
   if (existsSync(paths.launchStateFile) && Object.keys(readJsonObject(paths.launchStateFile)).length === 0) {
     unlinkQuietly(paths.launchStateFile);
   }
 
+  const revertedShortcutsOnly = revertRes.revertedCount - (revertRes.revertedAgySwitch || 0);
   logger.log(
-    `[冬雪莲] 插件模式卸载完成：${removedPluginDir ? '已删除插件目录，' : ''}${revertRes.revertedCount > 0 ? `已撤回 ${revertRes.revertedCount} 个快捷方式参数，` : ''}已清理配置项。`,
+    `[冬雪莲] 插件模式卸载完成：${removedPluginDir ? '已删除插件目录，' : ''}${revertedShortcutsOnly > 0 ? `已撤回 ${revertedShortcutsOnly} 个快捷方式参数，` : ''}${revertRes.revertedAgySwitch > 0 ? '已还原 agy-switch 启动参数，' : ''}已清理配置项。`,
   );
 
   return {
     uninstalled: true,
     removedPluginDir,
     revertedShortcuts: revertRes.revertedCount,
+    revertedAgySwitch: revertRes.revertedAgySwitch || 0,
   };
 }
 

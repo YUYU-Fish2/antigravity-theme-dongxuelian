@@ -203,27 +203,40 @@ export function restoreI18nDom(root = typeof document !== 'undefined' ? document
  * @param {Function} restoreDomFn
  */
 export function createI18nController(dict, version, restoreDomFn) {
-  const DICT = dict && typeof dict === 'object' ? dict : {};
   const VERSION = String(version || '0.1.0');
   const RE_CURLY_APOS = /[\u2018\u2019]/g;
   const DICT_OWN = Object.create(null);
   const DICT_APOS = new Map();
   const DICT_CI = new Map();
 
-  for (const k in DICT) {
-    if (!Object.prototype.hasOwnProperty.call(DICT, k)) continue;
-    const v = DICT[k];
-    if (typeof v !== 'string') continue;
-    DICT_OWN[k] = v;
-    const kNorm =
-      k.indexOf('\u2019') !== -1 || k.indexOf('\u2018') !== -1
-        ? k.replace(RE_CURLY_APOS, "'")
-        : k;
-    if (kNorm !== k && !Object.prototype.hasOwnProperty.call(DICT, kNorm) && !DICT_APOS.has(kNorm)) {
-      DICT_APOS.set(kNorm, v);
+  if (dict && typeof dict === 'object') {
+    for (const k in dict) {
+      if (!Object.prototype.hasOwnProperty.call(dict, k)) continue;
+      const v = dict[k];
+      if (typeof v !== 'string') continue;
+      DICT_OWN[k] = v;
+      const kNorm =
+        k.indexOf('\u2019') !== -1 || k.indexOf('\u2018') !== -1
+          ? k.replace(RE_CURLY_APOS, "'")
+          : k;
+      if (
+        kNorm !== k &&
+        !(Object.prototype.hasOwnProperty.call(dict, kNorm) && typeof dict[kNorm] === 'string') &&
+        !DICT_APOS.has(kNorm)
+      ) {
+        DICT_APOS.set(kNorm, v);
+      }
+      const lk = kNorm.toLowerCase();
+      if (
+        lk !== kNorm &&
+        !(Object.prototype.hasOwnProperty.call(dict, lk) && typeof dict[lk] === 'string') &&
+        !DICT_CI.has(lk)
+      ) {
+        DICT_CI.set(lk, v);
+      }
     }
-    const lk = kNorm.toLowerCase();
-    if (!DICT_CI.has(lk)) DICT_CI.set(lk, v);
+    // 消费完立即置空，避免在渲染进程闭包长期保留双份词典引用
+    dict = null;
   }
 
   const dictLookup = (s) => {
@@ -242,13 +255,19 @@ export function createI18nController(dict, version, restoreDomFn) {
     if (typeof aposAlias === 'string') return aposAlias;
     const c0 = sNorm.charCodeAt(0);
     if (c0 < 65 || c0 > 90) return undefined;
-    return DICT_CI.get(sNorm.toLowerCase());
+    const lk = sNorm.toLowerCase();
+    const ciOwn = DICT_OWN[lk];
+    if (typeof ciOwn === 'string') return ciOwn;
+    return DICT_CI.get(lk);
   };
 
   if (!(window.__dxlOrigTextMap instanceof WeakMap)) {
     window.__dxlOrigTextMap = new WeakMap();
   }
   const origTextMap = window.__dxlOrigTextMap;
+  const checkedAttrCache = new WeakMap();
+  // 未命中翻译的文本节点增量负向缓存，避免整页重扫时对未变化文本重复执行字典与上百条正则匹配
+  const missTextCache = new WeakMap();
 
   // 保护用户输入、Markdown AI 正文、代码块、终端、编辑器、文件树文件名、分支名、语音转写与批注正文及第三方监测插件不被汉化改写
   const CONTAINER_EXCLUDE_SELECTOR =
@@ -1422,6 +1441,7 @@ export function createI18nController(dict, version, restoreDomFn) {
     const currentVal = node.nodeValue;
     if (!currentVal) {
       origTextMap.delete(node);
+      missTextCache.delete(node);
       return;
     }
 
@@ -1429,19 +1449,30 @@ export function createI18nController(dict, version, restoreDomFn) {
     if (rec && rec.lastVal === currentVal && rec.ver === VERSION) {
       return;
     }
+    const parent = node.parentElement;
+    if (!rec) {
+      const miss = missTextCache.get(node);
+      if (miss && miss.val === currentVal && miss.ver === VERSION && miss.parent === parent) {
+        return;
+      }
+    }
     const origRaw = rec && rec.lastVal === currentVal ? rec.origRaw : currentVal;
 
-    const nextVal = computeTextTranslation(origRaw, node.parentElement);
+    const nextVal = computeTextTranslation(origRaw, parent);
     if (nextVal !== null) {
+      missTextCache.delete(node);
       origTextMap.set(node, { origRaw, lastVal: nextVal, ver: VERSION });
       if (node.nodeValue !== nextVal) {
         node.nodeValue = nextVal;
       }
-    } else if (rec) {
-      if (rec.lastVal === currentVal) {
-        node.nodeValue = origRaw;
+    } else {
+      if (rec) {
+        if (rec.lastVal === currentVal) {
+          node.nodeValue = origRaw;
+        }
+        origTextMap.delete(node);
       }
-      origTextMap.delete(node);
+      missTextCache.set(node, { val: origRaw, ver: VERSION, parent });
     }
   };
 
@@ -1454,6 +1485,8 @@ export function createI18nController(dict, version, restoreDomFn) {
       if (el.hasAttribute(origDataAttr)) el.removeAttribute(origDataAttr);
       if (el.hasAttribute(lastDataAttr)) el.removeAttribute(lastDataAttr);
       delete el[verProp];
+      const miss = checkedAttrCache.get(el);
+      if (miss) delete miss[attrName];
       return;
     }
     const savedOrig = el.getAttribute(origDataAttr);
@@ -1461,12 +1494,20 @@ export function createI18nController(dict, version, restoreDomFn) {
     if (savedOrig !== null && savedLast === cur && el[verProp] === VERSION) {
       return;
     }
+    if (savedOrig === null && savedLast === null) {
+      const miss = checkedAttrCache.get(el);
+      if (miss && miss.__ver === VERSION && miss[attrName] === cur) {
+        return;
+      }
+    }
     const origVal = savedOrig !== null && savedLast === cur ? savedOrig : cur;
     const trimmed = origVal.trim();
     const shouldSkipAttr = attrName === 'aria-label' && SKIP_ARIA_LABEL_VALUES.has(trimmed);
     const nextVal = shouldSkipAttr ? null : resolveAttrTranslation(trimmed, el);
 
     if (typeof nextVal === 'string') {
+      const miss = checkedAttrCache.get(el);
+      if (miss) delete miss[attrName];
       if (savedOrig !== origVal) el.setAttribute(origDataAttr, origVal);
       if (savedLast !== nextVal) el.setAttribute(lastDataAttr, nextVal);
       el[verProp] = VERSION;
@@ -1480,12 +1521,22 @@ export function createI18nController(dict, version, restoreDomFn) {
       if (savedOrig !== null) el.removeAttribute(origDataAttr);
       if (savedLast !== null) el.removeAttribute(lastDataAttr);
       el[verProp] = VERSION;
+      let miss = checkedAttrCache.get(el);
+      if (!miss || miss.__ver !== VERSION) {
+        miss = Object.create(null);
+        miss.__ver = VERSION;
+        checkedAttrCache.set(el, miss);
+      }
+      miss[attrName] = savedOrig !== null && savedLast === cur ? savedOrig : cur;
     }
   };
 
   const ATTR_NAMES = ['title', 'placeholder', 'aria-label'];
   const hasAnyTranslatableAttr = (el) =>
-    Boolean(el.hasAttribute && ATTR_NAMES.some((attr) => el.hasAttribute(attr)));
+    Boolean(
+      el.hasAttribute &&
+        (el.hasAttribute('title') || el.hasAttribute('placeholder') || el.hasAttribute('aria-label')),
+    );
   const translateElementAttrs = (el) => {
     if (!el || el.nodeType !== 1) return;
     for (let i = 0; i < ATTR_NAMES.length; i++) {
@@ -1502,7 +1553,10 @@ export function createI18nController(dict, version, restoreDomFn) {
   const walkerFilter = {
     acceptNode(node) {
       if (node.nodeType === 1) {
-        if (node.matches && node.matches(TEXT_EXCLUDE_SELECTOR)) {
+        if (
+          immutableTextExclCache.get(node) === true ||
+          (node.matches && node.matches(TEXT_EXCLUDE_SELECTOR))
+        ) {
           if (node.isConnected) {
             immutableTextExclCache.set(node, true);
           }

@@ -1313,3 +1313,137 @@ test('Antigravity 2.36.0 新增词典、动态模板、属性文案、防误译�
   assert.equal(credBannerHeadText.nodeValue, 'Environment error');
   assert.equal(deliveryRetryText.nodeValue, 'Retry');
 });
+
+test('低占用优化：词典小写键大写文本查找一致性与属性负向缓存跳过重复匹配', () => {
+  const page = createMockAntigravityPage({ light: true });
+  const { document, elements } = page;
+  const btnUpper = document.createElement('button');
+  const txtLowerDict = document.createTextNode('NEW');
+  btnUpper.appendChild(txtLowerDict);
+
+  const btnCaseDict = document.createElement('button');
+  const txtUpperCase = document.createTextNode('OPEN PANEL');
+  btnCaseDict.appendChild(txtUpperCase);
+
+  const plainSpan = document.createElement('span');
+  let titleReadCount = 0;
+  plainSpan.setAttribute('title', 'NotTranslatedCustomBadge');
+  const origGetAttribute = plainSpan.getAttribute.bind(plainSpan);
+  plainSpan.getAttribute = (name) => {
+    if (name === 'title') titleReadCount += 1;
+    return origGetAttribute(name);
+  };
+
+  elements.sidebar.appendChild(btnUpper);
+  elements.sidebar.appendChild(btnCaseDict);
+  elements.sidebar.appendChild(plainSpan);
+
+  const css = buildThemeCss({ rootDir: ROOT });
+  const script = buildInjectScript(css, {
+    avatar: false,
+    shift: true,
+    i18n: true,
+    i18nDict: {
+      new: '新建',
+      'Open Panel': '打开面板',
+    },
+    version: '0.1.0',
+  });
+  page.evaluate(script);
+  assert.equal(txtLowerDict.nodeValue, '新建');
+  assert.equal(txtUpperCase.nodeValue, '打开面板');
+  assert.equal(plainSpan.getAttribute('title'), 'NotTranslatedCustomBadge');
+
+  // 再次触发整页重扫时，未命中翻译的属性应命中 checkedAttrCache 快速路径且不产生异常还原残留
+  titleReadCount = 0;
+  for (const obs of page.observers) {
+    obs.trigger();
+  }
+  assert.ok(titleReadCount >= 1);
+  assert.equal(plainSpan.getAttribute('data-dxl-orig-title'), null);
+
+  page.evaluate(REMOVE_EXPRESSION);
+  assert.equal(txtLowerDict.nodeValue, 'NEW');
+  assert.equal(txtUpperCase.nodeValue, 'OPEN PANEL');
+});
+
+test('启动与渲染优化：未命中文本增量负向缓存跳过重复计算、文本与父节点变化自动失效，且单趟词典建表一致', () => {
+  const page = createMockAntigravityPage({ light: true });
+  const { document, elements } = page;
+
+  const hostDiv = document.createElement('div');
+  let closestCalls = 0;
+  const origClosest = hostDiv.closest.bind(hostDiv);
+  hostDiv.closest = (selector) => {
+    closestCalls += 1;
+    return origClosest(selector);
+  };
+  // 以 'R' 开头且未命中词典/动态规则的文本在首扫时会进入 isInHeaderOrBreadcrumb -> contextEl.closest(...)
+  const unmappedText = document.createTextNode('Random unmapped status text');
+  hostDiv.appendChild(unmappedText);
+
+  const btnCurly = document.createElement('button');
+  const curlyText = document.createTextNode("Don't save");
+  btnCurly.appendChild(curlyText);
+
+  const btnCase = document.createElement('button');
+  const upperText = document.createTextNode('OPEN PANEL');
+  btnCase.appendChild(upperText);
+
+  elements.sidebar.appendChild(hostDiv);
+  elements.sidebar.appendChild(btnCurly);
+  elements.sidebar.appendChild(btnCase);
+
+  const css = buildThemeCss({ rootDir: ROOT });
+  const script = buildInjectScript(css, {
+    avatar: false,
+    shift: true,
+    i18n: true,
+    i18nDict: {
+      'Don\u2019t save': '不保存（弯引号别名）',
+      'Open Panel': '打开面板',
+      'open panel': '小写优先',
+      Settings: '系统设置',
+    },
+    version: '0.1.0',
+  });
+  page.evaluate(script);
+
+  assert.equal(curlyText.nodeValue, '不保存（弯引号别名）');
+  assert.equal(upperText.nodeValue, '小写优先', '单趟建表应与原逻辑一致：已存在小写精确键时优先命中');
+  assert.equal(unmappedText.nodeValue, 'Random unmapped status text');
+  assert.ok(closestCalls >= 1, '首扫未命中文本应正常走完整检测');
+
+  // 二次整页重扫时，未变化且父节点未变的文本节点应命中 missTextCache，不再触发 closest()
+  closestCalls = 0;
+  for (const obs of page.observers) {
+    obs.trigger();
+  }
+  assert.equal(closestCalls, 0, '未命中文本二次重扫应命中增量负向缓存并跳过重复规则匹配');
+
+  // 文本节点内容变更为可翻译文案时，负向缓存应自动失效并正常翻译
+  unmappedText.nodeValue = 'Settings';
+  for (const obs of page.observers) {
+    obs.trigger();
+  }
+  assert.equal(unmappedText.nodeValue, '系统设置', '文本变更后负向缓存应失效并翻译');
+
+  // 父节点切换场景：文本先作为未命中节点缓存于 div，再变更为 'New' 并迁入 button 时应按新上下文翻译为 '新建'
+  unmappedText.nodeValue = 'Random unmapped again';
+  for (const obs of page.observers) {
+    obs.trigger();
+  }
+  const actionBtn = document.createElement('button');
+  unmappedText.nodeValue = 'New';
+  actionBtn.appendChild(unmappedText);
+  elements.sidebar.appendChild(actionBtn);
+  for (const obs of page.observers) {
+    obs.trigger();
+  }
+  assert.equal(unmappedText.nodeValue, '新建');
+
+  page.evaluate(REMOVE_EXPRESSION);
+  assert.equal(curlyText.nodeValue, "Don't save");
+  assert.equal(upperText.nodeValue, 'OPEN PANEL');
+  assert.equal(unmappedText.nodeValue, 'New');
+});

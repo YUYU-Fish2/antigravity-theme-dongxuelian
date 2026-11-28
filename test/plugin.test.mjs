@@ -17,15 +17,21 @@ import { buildInjectScript } from '../src/cdp.js';
 import {
   DEBUG_ADDRESS_FLAG,
   DEBUG_PORT_FLAG,
+  ensureAgySwitchLaunchConfig,
   ensureDesktopLaunchConfig,
+  getAgySwitchConfigPath,
   hasDebugFlags,
+  inspectAgySwitchLaunch,
   inspectDesktopLaunch,
   isAntigravityDesktopShortcut,
+  mergeDebugArgsArray,
   mergeDebugArguments,
   mergeDesktopEntry,
   parseLnkBuffer,
+  removeAgySwitchLaunchConfig,
   removeDesktopLaunchConfig,
   serializeAsciiJson,
+  stripDebugArgsArray,
   stripDebugArguments,
 } from '../src/launch.js';
 import {
@@ -37,6 +43,7 @@ import {
   installPlugin,
   uninstallPlugin,
 } from '../src/plugin.js';
+import { getPayloadCacheScriptPath } from '../src/runner.js';
 import { createMockAntigravityPage } from './helpers/mock-dom.mjs';
 
 const ROOT = new URL('../', import.meta.url);
@@ -228,7 +235,11 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
     assert.equal(existsSync(paths.sidecarEntryFile), true);
     assert.equal(existsSync(paths.panelHtmlFile), true);
     assert.equal(existsSync(paths.payloadCacheFile), true, '安装应预热生成 payload-cache.json');
-    assert.ok(buildSidecarManifest().args.includes('--max-semi-space-size=8'), 'Sidecar 新生代堆应放宽至 8MB');
+    assert.equal(existsSync(getPayloadCacheScriptPath(paths.payloadCacheFile)), true, '安装应预热生成 payload-cache.js');
+    const manifestArgs = buildSidecarManifest().args;
+    assert.ok(manifestArgs.includes('--max-semi-space-size=1'));
+    assert.ok(manifestArgs.includes('--max-old-space-size=24'));
+    assert.equal(manifestArgs.includes('--optimize-for-size'), false);
 
     const cfg = JSON.parse(readFileSync(configFile, 'utf8'));
     assert.equal(cfg.plugins[PLUGIN_ID].enabled, true);
@@ -336,6 +347,7 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
     assert.equal(existsSync(paths.pluginDir), false);
     assert.equal(existsSync(paths.sidecarPidFile), false);
     assert.equal(existsSync(paths.payloadCacheFile), false);
+    assert.equal(existsSync(getPayloadCacheScriptPath(paths.payloadCacheFile)), false);
     const cfgAfter = JSON.parse(readFileSync(configFile, 'utf8'));
     assert.equal(cfgAfter.plugins[PLUGIN_ID], undefined);
     assert.equal(cfgAfter.plugins['antigravity-pulse'].enabled, true);
@@ -380,11 +392,18 @@ test('回归测试：uninstallPlugin 先停进程再删目录、过期状态修�
   assert.equal(merged.added.length, 2);
   assert.equal(stripDebugArguments(merged.args, merged.added), rawArgs);
 
-  // 2. buildPluginPanelHtml 使用 .panel 承载 padding 而非 body，防止被 preload.js 覆盖
+  // 2. buildPluginPanelHtml 使用 .panel 承载 padding 而非 body，防止被 preload.js 覆盖，并包含手账胶囊开关与状态圆点
   const panelHtml = buildPluginPanelHtml();
   assert.ok(panelHtml.includes('.panel { padding: 14px; }'));
   assert.ok(panelHtml.includes('<main class="panel">'));
   assert.ok(/body\s*\{[^}]*padding:\s*0;/s.test(panelHtml));
+  assert.ok(
+    panelHtml.includes('appearance: none;') &&
+      panelHtml.includes('border-top: 1px dashed rgba(44, 66, 104, 0.12);') &&
+      panelHtml.includes('badgeEl.dataset.state') &&
+      panelHtml.includes('var(--primary-foreground, #FFFDF8)'),
+    'panel.html 应包含胶囊开关、手账虚线分隔、状态圆点与深浅宿主按钮安全变量',
+  );
 
   // 3. removeDesktopLaunchConfig 在 execPowerShell 失败时返回 0 并保留 state.windowsShortcuts
   const dir = mkdtempSync(join(tmpdir(), 'dxl-plugin-reg-'));
@@ -651,6 +670,277 @@ test('回归测试：launch 解析边界、Sidecar 空 token 保护/端口冲突
     if (occupant) {
       try {
         await new Promise((r) => occupant.close(r));
+      } catch {}
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agy-switch gui_config.json 参数探测、合并、损坏防护、ABV_DATA_DIR 与 macOS 兼容及可逆撤回', async () => {
+  // 1. 纯数组工具函数行为
+  const arrMerged = mergeDebugArgsArray(['--proxy-server=http://127.0.0.1:7890', '--', 'ws']);
+  assert.deepEqual(arrMerged.added, [DEBUG_PORT_FLAG, DEBUG_ADDRESS_FLAG]);
+  assert.deepEqual(arrMerged.args, [
+    '--proxy-server=http://127.0.0.1:7890',
+    DEBUG_PORT_FLAG,
+    DEBUG_ADDRESS_FLAG,
+    '--',
+    'ws',
+  ]);
+  assert.deepEqual(stripDebugArgsArray(arrMerged.args, arrMerged.added), [
+    '--proxy-server=http://127.0.0.1:7890',
+    '--',
+    'ws',
+  ]);
+
+  const dir = mkdtempSync(join(tmpdir(), 'dxl-agyswitch-unit-'));
+  const home = join(dir, 'home');
+  const env = { ...process.env, USERPROFILE: home, HOME: home };
+  delete env.ABV_DATA_DIR;
+
+  try {
+    // 2. 无 gui_config.json 时不误报也不创建文件
+    const missingInspect = inspectAgySwitchLaunch({ home, env });
+    assert.equal(missingInspect.detected, false);
+    assert.equal(missingInspect.configured, true);
+    const missingEnsure = await ensureAgySwitchLaunchConfig({ home, env });
+    assert.equal(missingEnsure.detected, false);
+    assert.equal(missingEnsure.repaired, false);
+    assert.equal(existsSync(missingInspect.configPath), false);
+
+    // 3. antigravity_args: null -> 写入数组 -> 保留其它字段 -> 撤回后精准还原为 null
+    const agyDir = join(home, '.antigravity_tools');
+    mkdirSync(agyDir, { recursive: true });
+    const cfgPath = getAgySwitchConfigPath({ home, env });
+    const stateFile = join(dir, 'launch-state.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ language: 'zh', theme: 'system', antigravity_args: null, nested: { ok: true } }, null, 2),
+      'utf8',
+    );
+    assert.equal(inspectAgySwitchLaunch({ home, env }).configured, false);
+
+    const fixNull = await ensureAgySwitchLaunchConfig({ home, env, stateFile });
+    assert.equal(fixNull.detected, true);
+    assert.equal(fixNull.configured, true);
+    assert.equal(fixNull.repaired, true);
+    const afterFixNull = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    assert.equal(afterFixNull.language, 'zh');
+    assert.deepEqual(afterFixNull.nested, { ok: true });
+    assert.deepEqual(afterFixNull.antigravity_args, [DEBUG_PORT_FLAG, DEBUG_ADDRESS_FLAG]);
+
+    const revNull = await removeAgySwitchLaunchConfig({ stateFile });
+    assert.equal(revNull.revertedCount, 1);
+    const afterRevNull = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    assert.equal(afterRevNull.antigravity_args, null);
+    assert.equal(afterRevNull.language, 'zh');
+
+    // 4. 已有数组与 -- 分隔符，以及仅部分缺少 DEBUG_ADDRESS_FLAG 的增量补齐与撤回
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ antigravity_args: ['--proxy-server=http://127.0.0.1:7890', '--', 'ws'] }),
+      'utf8',
+    );
+    await ensureAgySwitchLaunchConfig({ home, env, stateFile });
+    assert.deepEqual(JSON.parse(readFileSync(cfgPath, 'utf8')).antigravity_args, [
+      '--proxy-server=http://127.0.0.1:7890',
+      DEBUG_PORT_FLAG,
+      DEBUG_ADDRESS_FLAG,
+      '--',
+      'ws',
+    ]);
+    await removeAgySwitchLaunchConfig({ stateFile });
+    assert.deepEqual(JSON.parse(readFileSync(cfgPath, 'utf8')).antigravity_args, [
+      '--proxy-server=http://127.0.0.1:7890',
+      '--',
+      'ws',
+    ]);
+
+    writeFileSync(cfgPath, JSON.stringify({ antigravity_args: ['--remote-debugging-port=9222'] }), 'utf8');
+    const partialRes = await ensureAgySwitchLaunchConfig({ home, env, stateFile });
+    assert.deepEqual(partialRes.added, [DEBUG_ADDRESS_FLAG]);
+    assert.deepEqual(JSON.parse(readFileSync(cfgPath, 'utf8')).antigravity_args, [
+      '--remote-debugging-port=9222',
+      DEBUG_ADDRESS_FLAG,
+    ]);
+    await removeAgySwitchLaunchConfig({ stateFile });
+    assert.deepEqual(JSON.parse(readFileSync(cfgPath, 'utf8')).antigravity_args, ['--remote-debugging-port=9222']);
+
+    // 5. 损坏 JSON 或非数组 antigravity_args 不得覆盖原文件
+    const badJsonRaw = '{"antigravity_args": null, broken';
+    writeFileSync(cfgPath, badJsonRaw, 'utf8');
+    const badEnsure = await ensureAgySwitchLaunchConfig({ home, env, stateFile });
+    assert.equal(badEnsure.configured, false);
+    assert.equal(badEnsure.repaired, false);
+    assert.equal(readFileSync(cfgPath, 'utf8'), badJsonRaw);
+
+    const strArgsRaw = JSON.stringify({ antigravity_args: '--foo' });
+    writeFileSync(cfgPath, strArgsRaw, 'utf8');
+    const strEnsure = await ensureAgySwitchLaunchConfig({ home, env, stateFile });
+    assert.equal(strEnsure.configured, false);
+    assert.equal(strEnsure.repaired, false);
+    assert.equal(readFileSync(cfgPath, 'utf8'), strArgsRaw);
+
+    // 6. ABV_DATA_DIR 覆盖路径 + macOS 下 ensureDesktopLaunchConfig/removeDesktopLaunchConfig 仍修复并撤回 agy-switch
+    const customDataDir = join(dir, 'custom-abv');
+    mkdirSync(customDataDir, { recursive: true });
+    const customCfg = join(customDataDir, 'gui_config.json');
+    writeFileSync(customCfg, JSON.stringify({ theme: 'light' }), 'utf8');
+    const customEnv = { ...env, ABV_DATA_DIR: customDataDir };
+    const macState = join(dir, 'mac-launch-state.json');
+
+    const macEnsure = await ensureDesktopLaunchConfig({
+      platform: 'darwin',
+      home,
+      env: customEnv,
+      stateFile: macState,
+    });
+    assert.equal(macEnsure.supported, false);
+    assert.equal(macEnsure.configured, false);
+    assert.equal(macEnsure.repaired, true);
+    assert.equal(macEnsure.agySwitch.detected, true);
+    assert.equal(macEnsure.agySwitch.configured, true);
+    assert.deepEqual(JSON.parse(readFileSync(customCfg, 'utf8')).antigravity_args, [
+      DEBUG_PORT_FLAG,
+      DEBUG_ADDRESS_FLAG,
+    ]);
+
+    const macRev = await removeDesktopLaunchConfig({
+      platform: 'darwin',
+      home,
+      env: customEnv,
+      stateFile: macState,
+    });
+    assert.equal(macRev.revertedCount, 1);
+    assert.equal(macRev.revertedAgySwitch, 1);
+    assert.equal('antigravity_args' in JSON.parse(readFileSync(customCfg, 'utf8')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Sidecar 运行期间监控并自愈 agy-switch gui_config.json 覆盖写，卸载时精准还原', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dxl-agyswitch-e2e-'));
+  const home = join(dir, 'home');
+  const agyDir = join(home, '.antigravity_tools');
+  const cfgPath = join(agyDir, 'gui_config.json');
+  mkdirSync(agyDir, { recursive: true });
+  mkdirSync(join(home, '.gemini', 'config'), { recursive: true });
+  mkdirSync(join(home, 'Desktop'), { recursive: true });
+
+  writeFileSync(
+    join(home, '.gemini', 'config', 'config.json'),
+    JSON.stringify({ plugins: {} }),
+    'utf8',
+  );
+  writeFileSync(
+    join(home, 'Desktop', 'Antigravity.lnk'),
+    createSyntheticLnk({
+      target: 'C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe',
+      args: '--remote-debugging-port=0 --remote-debugging-address=127.0.0.1',
+    }),
+  );
+  writeFileSync(
+    cfgPath,
+    JSON.stringify({ language: 'zh', antigravity_args: null }, null, 2),
+    'utf8',
+  );
+
+  const isolatedEnv = {
+    ...process.env,
+    USERPROFILE: home,
+    HOME: home,
+    APPDATA: join(home, 'AppData', 'Roaming'),
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
+  };
+  delete isolatedEnv.ABV_DATA_DIR;
+
+  const silentLogger = { log: () => {}, warn: () => {}, error: () => {} };
+  let sidecarChild = null;
+
+  try {
+    const installRes = await installPlugin({
+      rootDir: ROOT,
+      home,
+      platform: 'win32',
+      env: isolatedEnv,
+      logger: silentLogger,
+    });
+    assert.equal(installRes.launch.agySwitch.detected, true);
+    assert.equal(installRes.launch.agySwitch.configured, true);
+    assert.deepEqual(JSON.parse(readFileSync(cfgPath, 'utf8')).antigravity_args, [
+      DEBUG_PORT_FLAG,
+      DEBUG_ADDRESS_FLAG,
+    ]);
+
+    const paths = getPluginPaths({ home, env: isolatedEnv });
+    sidecarChild = spawn(process.execPath, [paths.sidecarEntryFile], {
+      cwd: paths.sidecarDir,
+      env: {
+        ...isolatedEnv,
+        ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
+        ANTIGRAVITY_SIDECAR_UI_TOKEN: 'e2e-token',
+        ANTIGRAVITY_EXECUTABLE_DATA_DIR: paths.dataDir,
+      },
+      stdio: 'ignore',
+    });
+
+    const waitDeadline = Date.now() + 5000;
+    let webPort = null;
+    while (Date.now() < waitDeadline) {
+      if (existsSync(paths.statusFile)) {
+        try {
+          const st = JSON.parse(readFileSync(paths.statusFile, 'utf8'));
+          if (Number.isInteger(st.webPort) && st.webPort > 0 && st.agySwitchDetected) {
+            webPort = st.webPort;
+            break;
+          }
+        } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.ok(webPort, 'Sidecar 应在启动后上报 agySwitchDetected 状态');
+
+    const stateRes = await fetch(`http://127.0.0.1:${webPort}/api/state`);
+    assert.equal(stateRes.status, 200);
+    const stateBody = await stateRes.json();
+    assert.equal(stateBody.status.agySwitchDetected, true);
+    assert.equal(stateBody.status.agySwitchConfigured, true);
+
+    // 模拟 agy-switch-desktop 保存设置时将 antigravity_args 覆盖回 null
+    writeFileSync(cfgPath, JSON.stringify({ language: 'zh', antigravity_args: null }, null, 2), 'utf8');
+
+    const healDeadline = Date.now() + 5000;
+    let healed = false;
+    while (Date.now() < healDeadline) {
+      try {
+        const cur = JSON.parse(readFileSync(cfgPath, 'utf8'));
+        if (Array.isArray(cur.antigravity_args) && cur.antigravity_args.includes(DEBUG_PORT_FLAG)) {
+          healed = true;
+          break;
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.equal(healed, true, 'Sidecar 应通过 fs.watch 在 antigravity_args 被覆写后自动自愈补回');
+
+    sidecarChild.kill('SIGTERM');
+    await new Promise((r) => sidecarChild.once('exit', r));
+    sidecarChild = null;
+
+    const unRes = await uninstallPlugin({
+      home,
+      platform: 'win32',
+      env: isolatedEnv,
+      portFile: join(dir, 'missing-port'),
+      logger: silentLogger,
+    });
+    assert.equal(unRes.revertedAgySwitch, 1);
+    assert.equal(JSON.parse(readFileSync(cfgPath, 'utf8')).antigravity_args, null);
+  } finally {
+    if (sidecarChild && sidecarChild.exitCode === null) {
+      try {
+        sidecarChild.kill('SIGKILL');
       } catch {}
     }
     rmSync(dir, { recursive: true, force: true });

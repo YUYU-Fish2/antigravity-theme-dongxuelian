@@ -114,3 +114,44 @@ test('包含 @container 响应式抱书构图、防穿透卡片、渐隐条修�
     '[data-dxl-stage="conversation"] 应使用 overflow-x: clip 仅裁切横向溢出',
   );
 });
+
+test('包含 UI 舒适度优化（代码槽/AA 对比度、双层暖影、侧栏书签与 2.36.0 新界面柔化，且保持立绘规则不变）', () => {
+  assert.ok(
+    css.includes('--dxl-code-well: #F3F0E8') &&
+      css.includes('--syntax-comment: #606B80 !important') &&
+      css.includes('body.theme-light .md-code-surface') &&
+      css.includes('body.theme-light .agy-md-table'),
+    '缺少代码纸槽、WCAG AA 注释色或 Markdown 表格样式',
+  );
+  assert.ok(
+    css.includes('--glass-shadow:') &&
+      css.includes('--peek-shadow:') &&
+      css.includes('inset 3px 0 0 var(--dxl-accent)') &&
+      css.includes('[class~="bottom-0"][class~="left-4"][class~="pointer-events-none"][style*="linear-gradient"]'),
+    '缺少双层暖影、侧栏书签线或 left-4 渐隐条适配',
+  );
+  assert.ok(
+    css.includes('.agy-floating-composer-pill.surface-composer') &&
+      css.includes('[data-testid="feed-card"]') &&
+      css.includes('[data-testid="credential-auth-pill"]') &&
+      css.includes('.agy-field:has([data-testid="settings-search-input"])') &&
+      css.includes('[data-testid="session-ref-card"]') &&
+      css.includes('[data-testid="agent-remote-session-search-highlight"]'),
+    '缺少 Antigravity 2.36.0 新界面柔化样式',
+  );
+  assert.ok(
+    css.includes('linear-gradient(90deg, transparent 34%, rgb(0 0 0 / 0.16) 46%, #000 57%, #000 calc(100% - 28px), transparent)') &&
+      !css.includes('saturate(0.92)'),
+    '未选 ③ 时抱书立绘遮罩与滤镜应保持原样不变',
+  );
+  assert.ok(
+    css.includes('rgba(237, 236, 233, 0.34)') &&
+      css.includes('[data-testid="settings-button"]') &&
+      css.includes('[data-testid="changed-files-card-header"]') &&
+      css.includes('[data-testid="changed-files-card-review"]') &&
+      css.includes('a[data-testid="breadcrumb-segment"]') &&
+      css.includes('.agy-composer-footer #ag-pulse-status-bar') &&
+      css.includes('rgba(255, 253, 248, 0.90)'),
+    '缺少主页面 5 项视觉精修规则（侧栏微晕与设置托盘、文件变更卡片与审阅按钮、面包屑层次、底栏降噪、去碎框与便签引用块）',
+  );
+});
