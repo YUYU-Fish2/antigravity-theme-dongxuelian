@@ -15,6 +15,7 @@ import { getPortFilePath } from './cdp.js';
 import {
   ensureDesktopLaunchConfig,
   inspectDesktopLaunch,
+  readStrictJsonObject,
   removeDesktopLaunchConfig,
 } from './launch.js';
 import {
@@ -68,6 +69,17 @@ function atomicWriteJson(filePath, data) {
   const tmpPath = `${filePath}.${process.pid}.tmp`;
   writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
   renameSync(tmpPath, filePath);
+}
+
+function readHostConfig(filePath) {
+  const result = readStrictJsonObject(filePath);
+  if (result.error === 'missing') return {};
+  if (!result.ok) throw new Error(`无法安全读取宿主配置：${filePath}（${result.error}）`);
+  const { plugins } = result.value;
+  if (plugins != null && (typeof plugins !== 'object' || Array.isArray(plugins))) {
+    throw new Error(`宿主配置中的 plugins 格式无效：${filePath}`);
+  }
+  return result.value;
 }
 
 /**
@@ -317,7 +329,7 @@ export function buildPluginPanelHtml() {
  */
 export function buildSidecarEntrySource() {
   return `import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -429,40 +441,43 @@ let currentState = {
   checkedAt: new Date().toISOString(),
 };
 
+const statusFields = ['state', 'attachedCount', 'launchConfigured', 'agySwitchDetected', 'agySwitchConfigured', 'message', 'webPort'];
+let statusWritten = false;
 function writeStatus(patch) {
-  currentState = { ...currentState, ...patch, checkedAt: new Date().toISOString() };
+  const next = { ...currentState, ...patch };
+  if (statusWritten && statusFields.every((key) => next[key] === currentState[key])) return;
+  currentState = { ...next, checkedAt: new Date().toISOString() };
   try {
     atomicJson(STATUS_FILE, currentState);
+    statusWritten = true;
   } catch {
-    // 状态写入失败不影响主流程
+    statusWritten = false;
   }
 }
 
+let nativeLaunchSupported = false;
+let nativeLaunchConfigured = false;
 let lastRepairAt = 0;
+let lastRepairResult = null;
 let repairInFlight = null;
+const agySwitchRepairedMessage = '[冬雪莲] 已自动为 agy-switch 补全 Antigravity 调试启动参数（自动切号重启将保留主题）。';
 async function repairShortcuts(force = false) {
   if (repairInFlight) return repairInFlight;
-  const { ensureDesktopLaunchConfig, inspectDesktopLaunch } = await loadLaunch();
-  if (repairInFlight) return repairInFlight;
-  if (!force && Date.now() - lastRepairAt < 60000) {
-    const inspected = inspectDesktopLaunch({ home: HOME });
-    writeStatus({
-      launchConfigured: Boolean(inspected.configured),
-      agySwitchDetected: Boolean(inspected.agySwitch?.detected),
-      agySwitchConfigured: inspected.agySwitch?.configured !== false,
-    });
-    return inspected;
-  }
-  lastRepairAt = Date.now();
-  repairInFlight = ensureDesktopLaunchConfig({ home: HOME, stateFile: LAUNCH_STATE_FILE })
+  if (!force && lastRepairResult && Date.now() - lastRepairAt < 60000) return lastRepairResult;
+  repairInFlight = loadLaunch()
+    .then(({ ensureDesktopLaunchConfig }) => ensureDesktopLaunchConfig({ home: HOME, stateFile: LAUNCH_STATE_FILE }))
     .then((res) => {
+      lastRepairResult = res;
+      lastRepairAt = Date.now();
+      nativeLaunchSupported = Boolean(res.supported);
+      nativeLaunchConfigured = Boolean(res.nativeConfigured ?? res.configured);
       writeStatus({
         launchConfigured: Boolean(res.configured),
         agySwitchDetected: Boolean(res.agySwitch?.detected),
         agySwitchConfigured: res.agySwitch?.configured !== false,
       });
       if (res.agySwitch?.repaired) {
-        logger.log('[冬雪莲] 已自动为 agy-switch 补全 Antigravity 调试启动参数（自动切号重启将保留主题）。');
+        logger.log(agySwitchRepairedMessage);
       } else if (res.repaired) {
         logger.log('[冬雪莲] 已自动修复 Antigravity 快捷方式调试参数，重启客户端后即可连接。');
       }
@@ -476,7 +491,8 @@ async function repairShortcuts(force = false) {
 
 let watcher = null;
 let lastKey = '';
-let applying = Promise.resolve();
+let syncRunning = null;
+let syncPending = false;
 let stopping = false;
 
 async function syncController() {
@@ -546,9 +562,23 @@ async function syncController() {
 }
 
 const scheduleSync = () => {
-  applying = applying.then(() => syncController()).catch((err) => {
-    logger.warn(\`[冬雪莲] 同步状态异常：\${err.message}\`);
-  });
+  if (stopping) return syncRunning;
+  syncPending = true;
+  if (!syncRunning) {
+    syncRunning = (async () => {
+      try {
+        while (syncPending && !stopping) {
+          syncPending = false;
+          await syncController().catch((err) => {
+            logger.warn(\`[冬雪莲] 同步状态异常：\${err.message}\`);
+          });
+        }
+      } finally {
+        syncRunning = null;
+      }
+    })();
+  }
+  return syncRunning;
 };
 
 const watchers = [];
@@ -571,30 +601,68 @@ watchTargetFile(CONFIG_FILE);
 watchTargetFile(SETTINGS_FILE);
 
 let agySwitchTimer = null;
+let agySwitchWatcher = null;
+let agySwitchWatchDir = null;
+const scheduleAgySwitchRepair = () => {
+  if (stopping) return;
+  clearTimeout(agySwitchTimer);
+  agySwitchTimer = setTimeout(async () => {
+    agySwitchTimer = null;
+    watchAgySwitchConfig();
+    try {
+      const { ensureAgySwitchLaunchConfig } = await loadLaunch();
+      if (stopping || !readPluginEnabled()) return;
+      const result = await ensureAgySwitchLaunchConfig({ home: HOME, stateFile: LAUNCH_STATE_FILE });
+      const agySwitchReady = !result.detected || result.configured;
+      const patch = {
+        agySwitchDetected: result.detected,
+        agySwitchConfigured: result.configured,
+      };
+      if (lastRepairResult) {
+        patch.launchConfigured = nativeLaunchSupported ? nativeLaunchConfigured && agySwitchReady : false;
+        lastRepairResult = { ...lastRepairResult, configured: patch.launchConfigured, agySwitch: result };
+      }
+      writeStatus(patch);
+      if (result.repaired) logger.log(agySwitchRepairedMessage);
+    } catch {}
+  }, 200);
+};
+
 const watchAgySwitchConfig = () => {
-  const dir = dirname(AGY_SWITCH_CONFIG_FILE);
-  const base = basename(AGY_SWITCH_CONFIG_FILE);
-  if (!existsSync(dir)) return;
+  let target = AGY_SWITCH_CONFIG_FILE;
+  while (!existsSync(dirname(target))) {
+    const parent = dirname(target);
+    if (parent === target) return;
+    target = parent;
+  }
+  const dir = dirname(target);
+  if (agySwitchWatcher && dir === agySwitchWatchDir) return;
+  agySwitchWatcher?.close();
+  agySwitchWatcher = null;
+  const base = basename(target);
   try {
-    const w = watch(dir, (_evt, filename) => {
-      if (stopping || (filename && basename(String(filename)) !== base)) return;
-      clearTimeout(agySwitchTimer);
-      agySwitchTimer = setTimeout(async () => {
-        agySwitchTimer = null;
-        if (stopping || !readPluginEnabled()) return;
-        try {
-          const { inspectAgySwitchLaunch } = await loadLaunch();
-          if (stopping || !readPluginEnabled()) return;
-          const inspected = inspectAgySwitchLaunch({ home: HOME });
-          if (inspected.detected && !inspected.configured) {
-            void repairShortcuts(true);
-          }
-        } catch {}
-      }, 200);
+    const w = watch(dir, (event, filename) => {
+      if (agySwitchWatcher !== w) return;
+      const name = filename && basename(String(filename));
+      if (!name || name === base) scheduleAgySwitchRepair();
+      else if (event === 'rename' && name === basename(dir)) {
+        agySwitchWatchDir = null;
+        scheduleAgySwitchRepair();
+      }
     });
-    w.on?.('error', () => {});
-    watchers.push(w);
-  } catch {}
+    agySwitchWatcher = w;
+    agySwitchWatchDir = dir;
+    w.on('error', () => {
+      if (agySwitchWatcher !== w) return;
+      agySwitchWatchDir = null;
+      scheduleAgySwitchRepair();
+    });
+    // 补上查找祖先与挂载监听之间已创建的下一级目录。
+    if (target !== AGY_SWITCH_CONFIG_FILE && existsSync(target)) scheduleAgySwitchRepair();
+  } catch (err) {
+    // 监听挂载前目录刚被移走时，从仍存在的祖先重新定位。
+    if (err.code === 'ENOENT') scheduleAgySwitchRepair();
+  }
 };
 watchAgySwitchConfig();
 
@@ -605,7 +673,16 @@ async function startWebUiServer() {
   if (!Number.isInteger(port) || port < 0 || port > 65535) return null;
   const token = (process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '').trim() || randomBytes(24).toString('hex');
 
-  const getPanelHtml = () => readFileSync(PANEL_HTML_PATH, 'utf8');
+  let panelMtime;
+  let panelHtml;
+  const getPanelHtml = () => {
+    const { mtimeMs } = statSync(PANEL_HTML_PATH);
+    if (mtimeMs !== panelMtime) {
+      panelHtml = readFileSync(PANEL_HTML_PATH, 'utf8');
+      panelMtime = mtimeMs;
+    }
+    return panelHtml;
+  };
   const handleGetState = () => ({ status: currentState, settings: readSettings() });
   const handleUpdateSettings = async (body) => {
     const next = { ...readJson(SETTINGS_FILE, {}) };
@@ -613,8 +690,7 @@ async function startWebUiServer() {
       if (typeof body?.[k] === 'boolean') next[k] = body[k];
     }
     atomicJson(SETTINGS_FILE, next);
-    scheduleSync();
-    await applying;
+    await scheduleSync();
     return handleGetState();
   };
   const handleReinject = async () => {
@@ -765,14 +841,14 @@ async function startWebUiServer() {
 
 let serverHandle = null;
 // 先发起首轮 CDP 注入，再并行拉起控制面板 HTTP 服务，避免面板初始化阻塞首屏渲染
-scheduleSync();
+const initialSync = scheduleSync();
 const serverPromise = startWebUiServer()
   .then((handle) => {
     serverHandle = handle;
     return handle;
   })
   .catch(() => null);
-await Promise.all([applying, serverPromise]);
+await Promise.all([initialSync, serverPromise]);
 logger.log('[冬雪莲] Antigravity 插件 Sidecar 已启动（宿主托管，零系统自启与轮询）。');
 
 let shuttingDown = false;
@@ -782,11 +858,12 @@ async function shutdown() {
   stopping = true;
   clearTimeout(agySwitchTimer);
   agySwitchTimer = null;
+  agySwitchWatcher?.close();
   for (const w of watchers) {
     try { w.close(); } catch {}
   }
   watchers.length = 0;
-  await applying.catch(() => {});
+  await syncRunning;
   if (watcher) {
     await watcher.stop().catch(() => {});
     watcher = null;
@@ -824,14 +901,6 @@ export async function installPlugin(options = {}) {
       ? resolve(process.cwd(), options.i18nOverride.trim())
       : undefined;
 
-  const { version } = prepareRuntimePayload({
-    rootDir,
-    avatar,
-    shift,
-    i18n,
-    i18nOverride,
-  });
-
   const paths = getPluginPaths({
     home,
     env,
@@ -840,21 +909,28 @@ export async function installPlugin(options = {}) {
     dataDir: options.dataDir,
   });
 
-  const resolvedPluginsRoot = resolve(paths.pluginsRoot);
-  const resolvedPluginDir = resolve(paths.pluginDir);
-  if (dirname(resolvedPluginDir) !== resolvedPluginsRoot) {
-    // 若测试传入了自定义路径则允许，默认目录必须落在 plugins 根下且不能是符号链接
-  } else if (existsSync(resolvedPluginDir) && lstatSync(resolvedPluginDir).isSymbolicLink()) {
-    throw new Error(`插件目标路径不得为符号链接：${resolvedPluginDir}`);
+  readHostConfig(paths.configFile);
+  for (const target of [paths.pluginDir, paths.dataDir]) {
+    if (lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(`插件目标路径不得为符号链接：${target}`);
+    }
+  }
+  // 写入插件目录前预先校验所有必需打包文件存在（避免 --no-avatar 时缺文件导致半写覆盖）
+  for (const name of BUNDLED_SRC_FILES) {
+    const srcFile = join(rootDir, 'src', name);
+    if (!existsSync(srcFile)) {
+      throw new Error(`缺少插件必需源码文件：${srcFile}`);
+    }
+  }
+  for (const relAsset of BUNDLED_ASSET_FILES) {
+    const assetFile = join(rootDir, 'assets', relAsset);
+    if (!existsSync(assetFile)) {
+      throw new Error(`缺少插件必需资源文件：${assetFile}`);
+    }
   }
 
-  mkdirSync(paths.sidecarDir, { recursive: true });
-  mkdirSync(join(paths.pluginDir, 'src'), { recursive: true });
-  mkdirSync(join(paths.pluginDir, 'assets'), { recursive: true });
-  mkdirSync(paths.dataDir, { recursive: true });
-
-  // 预热预编译载荷缓存，保证首次拉起 Sidecar 直接命中热缓存
-  prepareRuntimePayload({
+  // 编译成功后由 prepareRuntimePayload 创建缓存目录，随后才部署插件文件。
+  const { version } = prepareRuntimePayload({
     rootDir,
     avatar,
     shift,
@@ -862,6 +938,10 @@ export async function installPlugin(options = {}) {
     i18nOverride,
     cacheFile: paths.payloadCacheFile,
   });
+
+  mkdirSync(paths.sidecarDir, { recursive: true });
+  mkdirSync(join(paths.pluginDir, 'src'), { recursive: true });
+  mkdirSync(join(paths.pluginDir, 'assets'), { recursive: true });
 
   for (const name of BUNDLED_SRC_FILES) {
     cpSync(join(rootDir, 'src', name), join(paths.pluginDir, 'src', name));
@@ -917,7 +997,7 @@ export async function installPlugin(options = {}) {
     installedAt: new Date().toISOString(),
   });
 
-  const config = readJsonObject(paths.configFile);
+  const config = readHostConfig(paths.configFile);
   const plugins = config.plugins && typeof config.plugins === 'object' ? { ...config.plugins } : {};
   const existingEntry = plugins[PLUGIN_ID] && typeof plugins[PLUGIN_ID] === 'object' ? { ...plugins[PLUGIN_ID] } : {};
   plugins[PLUGIN_ID] = { ...existingEntry, enabled: true };
@@ -980,6 +1060,7 @@ export async function uninstallPlugin(options = {}) {
     dataDir: options.dataDir,
   });
 
+  readHostConfig(paths.configFile);
   const revertRes = await removeDesktopLaunchConfig({
     platform,
     home,
@@ -1009,7 +1090,7 @@ export async function uninstallPlugin(options = {}) {
   }
 
   if (existsSync(paths.configFile)) {
-    const config = readJsonObject(paths.configFile);
+    const config = readHostConfig(paths.configFile);
     if (config.plugins && Object.prototype.hasOwnProperty.call(config.plugins, PLUGIN_ID)) {
       delete config.plugins[PLUGIN_ID];
     }

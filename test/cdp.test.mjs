@@ -6,8 +6,11 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { Worker } from 'node:worker_threads';
+import { pathToFileURL } from 'node:url';
 import { buildThemeCss, loadThemeAssets } from '../src/assets.js';
 import {
+  CdpSession,
   REMOVE_EXPRESSION,
   buildInjectScript,
   compactInjectCss,
@@ -18,11 +21,122 @@ import {
   readPort,
 } from '../src/cdp.js';
 import { MiniWebSocket } from '../src/net.js';
+import { computePayloadFingerprint } from '../src/watch.js';
 import { getPayloadCacheScriptPath, injectOnce, parseCliArgs, prepareRuntimePayload, removeOnce, startWatch } from '../src/runner.js';
 import { startMockCdpServer } from './helpers/mock-cdp.mjs';
 import { createMockAntigravityPage } from './helpers/mock-dom.mjs';
 
 const ROOT = new URL('../', import.meta.url);
+
+test('injectOnce、首次挂载和 reinjectNow 均以四个窗口为并发上限', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dxl-concurrency-'));
+  const server = await startMockCdpServer();
+  let active = 0;
+  let peak = 0;
+  let discoveryAtFirstEvaluation = false;
+  let discovered = false;
+  t.mock.method(CdpSession.prototype, 'connect', async () => {});
+  t.mock.method(CdpSession.prototype, 'sendRaw', async (method) => {
+    if (method === 'Target.setDiscoverTargets') discovered = true;
+    if (method !== 'Runtime.evaluate') return { identifier: 'script' };
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise((done) => setImmediate(done));
+    discoveryAtFirstEvaluation ||= discovered;
+    active--;
+    return { result: { value: true } };
+  });
+  const ids = Array.from({ length: 7 }, (_, i) => 'window-' + i);
+  const options = {
+    port: server.port, portFile: join(dir, 'port'), pidFile: join(dir, 'pid'),
+    watchCoreAssets: false, i18n: false, avatar: false, logger: { log() {}, warn() {} },
+  };
+  let watcher;
+  try {
+    for (const id of ids) server.addPage({ id });
+    const injected = await injectOnce(options);
+    assert.deepEqual(injected.results.map((page) => page.id), ids);
+    assert.equal(peak, 4);
+    peak = 0;
+    watcher = await startWatch(options);
+    assert.equal(watcher.getAttachedCount(), ids.length);
+    assert.equal(discoveryAtFirstEvaluation, true);
+    assert.equal(peak, 4);
+    peak = 0;
+    assert.equal(await watcher.reinjectNow(), ids.length);
+    assert.equal(peak, 4);
+    await watcher.stop();
+    peak = 0;
+    assert.equal((await removeOnce(options)).removedCount, ids.length);
+    assert.equal(peak, 4);
+  } finally {
+    await watcher?.stop();
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--no-i18n 在多次 DOM 变更时仅首次扫描原始属性', () => {
+  const page = createMockAntigravityPage({ light: true });
+  const body = page.elements.body;
+  const query = body.querySelectorAll.bind(body);
+  let restores = 0;
+  body.querySelectorAll = (selector) => {
+    if (selector.includes('[data-dxl-orig-title]')) restores++;
+    return query(selector);
+  };
+  page.evaluate(buildInjectScript('body {}', parseCliArgs(['--no-i18n'])));
+  assert.equal(restores, 1);
+  for (let i = 0; i < 3; i++) {
+    body.appendChild(page.document.createElement('div'));
+    page.observers[0].cb([{ type: 'childList', target: body }]);
+  }
+  assert.equal(restores, 1);
+});
+
+test('bin/watch.js 经 watchLoop 从默认缓存注入，编译器模块可缺席', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dxl-watch-cli-'));
+  const server = await startMockCdpServer();
+  let worker;
+  try {
+    for (const file of ['package.json', 'bin/watch.js', 'src/watch.js', 'src/cdp-client.js', 'src/net.js']) {
+      cpSync(new URL(file, ROOT), join(dir, file));
+    }
+    const cacheDir = join(dir, '.runtime');
+    mkdirSync(cacheDir);
+    const script = '"default cache"';
+    writeFileSync(join(cacheDir, 'payload-cache.js'), script);
+    writeFileSync(join(cacheDir, 'payload-cache.json'), JSON.stringify({
+      fingerprint: computePayloadFingerprint({ resolvedRoot: dir, avatar: true, shift: true, i18n: true }),
+      version: 'test', scriptFile: 'payload-cache.js',
+      scriptSha256: createHash('sha256').update(script).digest('hex'),
+    }));
+    server.addPage({ id: 'cached' });
+    // 独立模块图只包含轻量入口及其依赖。监听启动后通过正常信号路径退出。
+    worker = new Worker(`
+      const { workerData } = require('node:worker_threads');
+      process.argv = [process.execPath, workerData.entry, '--port', String(workerData.port)];
+      console.log = (message) => {
+        if (message.includes('监听模式已启动')) setImmediate(() => process.emit('SIGTERM'));
+      };
+      import(workerData.entry).catch((err) => { throw err; });
+    `, { eval: true, workerData: { entry: pathToFileURL(join(dir, 'bin/watch.js')).href, port: server.port } });
+    await new Promise((done, reject) => {
+      const timer = setTimeout(() => reject(new Error('watch 启动超时')), 5000);
+      worker.once('error', reject);
+      worker.once('exit', (code) => {
+        clearTimeout(timer);
+        if (code === 0) done();
+        else reject(new Error('watch 异常退出 ' + code));
+      });
+    });
+    assert.deepEqual(server.getPageState('cached').evaluations, [script]);
+  } finally {
+    await worker?.terminate();
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('getPortFilePath 按各平台规则解析 DevToolsActivePort 路径', () => {
   assert.equal(
@@ -1032,6 +1146,21 @@ test('低占用优化：双文件预编译缓存(<4KB元数据)、零 Page.enabl
     const second = prepareRuntimePayload({ rootDir: tempRoot, cacheFile });
     assert.equal(second.fromCache, true);
     assert.equal(second.script, first.script);
+
+    writeFileSync(scriptCacheFile, 'torn cache');
+    const repaired = prepareRuntimePayload({ rootDir: tempRoot, cacheFile });
+    assert.equal(repaired.fromCache, false);
+    assert.equal(repaired.script, first.script);
+    const metadata = JSON.parse(readFileSync(cacheFile, 'utf8'));
+    assert.equal(metadata.scriptSha256, createHash('sha256').update(first.script).digest('hex'));
+    delete metadata.scriptSha256;
+    writeFileSync(cacheFile, JSON.stringify(metadata));
+    const rebuilt = prepareRuntimePayload({ rootDir: tempRoot, cacheFile });
+    assert.equal(rebuilt.fromCache, false, '缺少 scriptSha256 的双文件缓存应安全重建');
+    assert.equal(
+      JSON.parse(readFileSync(cacheFile, 'utf8')).scriptSha256,
+      createHash('sha256').update(first.script).digest('hex'),
+    );
 
     // 2. injectOnce 不发送 Page.enable 且仍注册 Page.addScriptToEvaluateOnNewDocument
     const server = await startMockCdpServer();

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -7,9 +7,12 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { createServer as createNetServer } from 'node:net';
 import test from 'node:test';
 import { buildThemeCss, loadThemeAssets } from '../src/assets.js';
@@ -47,6 +50,83 @@ import { getPayloadCacheScriptPath } from '../src/runner.js';
 import { createMockAntigravityPage } from './helpers/mock-dom.mjs';
 
 const ROOT = new URL('../', import.meta.url);
+
+function isolatedHomeEnv(home) {
+  return {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, 'AppData', 'Roaming'),
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    ABV_DATA_DIR: '',
+    ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+  };
+}
+
+async function waitForExit(child) {
+  if (child.exitCode === null && child.signalCode === null) {
+    await once(child, 'exit', { signal: AbortSignal.timeout(5000) });
+  }
+}
+
+async function assertSingleRead(file, operation) {
+  const original = fs.readFileSync;
+  let reads = 0;
+  fs.readFileSync = function (path, ...args) {
+    if (path === file) reads++;
+    return original.call(this, path, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    const result = await operation();
+    assert.equal(reads, 1, file);
+    return result;
+  } finally {
+    fs.readFileSync = original;
+    syncBuiltinESMExports();
+  }
+}
+
+for (const operation of [installPlugin, uninstallPlugin]) {
+  test(operation.name + ' 遇到无效宿主配置时保留原文件和插件目录', async (t) => {
+    const home = mkdtempSync(join(tmpdir(), 'dxl-config-'));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const paths = getPluginPaths({ home, env: {} });
+    mkdirSync(paths.pluginsRoot, { recursive: true });
+    if (operation === uninstallPlugin) mkdirSync(paths.pluginDir);
+    for (const original of ['{"unfinished":', '[]', '{"plugins":["existing"]}']) {
+      writeFileSync(paths.configFile, original);
+      await assert.rejects(operation({
+        home, env: {}, rootDir: ROOT, platform: 'darwin',
+        portFile: join(home, 'missing-port'), logger: { log() {}, warn() {} },
+      }), /config\.json/);
+      assert.equal(readFileSync(paths.configFile, 'utf8'), original);
+      assert.equal(existsSync(paths.pluginDir), operation === uninstallPlugin);
+      assert.equal(existsSync(paths.dataDir), false);
+    }
+  });
+}
+
+test('安装先校验宿主配置和目标链接，编译失败时保留部署目录原状', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dxl-install-preflight-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const paths = getPluginPaths({ home, env: {} });
+  const install = () => installPlugin({ home, env: {}, rootDir: join(home, 'missing-runtime') });
+  mkdirSync(paths.pluginsRoot, { recursive: true });
+  writeFileSync(paths.configFile, '[]');
+  await assert.rejects(install, /config\.json/);
+  writeFileSync(paths.configFile, '{}');
+  const target = join(home, 'other-plugin');
+  mkdirSync(target);
+  fs.symlinkSync(target, paths.pluginDir, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(install, /符号链接/);
+  assert.deepEqual(fs.readdirSync(target), []);
+  fs.unlinkSync(paths.pluginDir);
+  await assert.rejects(install, /missing-runtime/);
+  assert.equal(existsSync(paths.pluginDir), false);
+  assert.equal(existsSync(paths.dataDir), false);
+  assert.equal(readFileSync(paths.configFile, 'utf8'), '{}');
+});
 
 /** 构造最小可用的 MS-SHLLINK (.lnk) 二进制测试样本（含 Unicode LinkInfo 与 args） */
 function createSyntheticLnk({ target, args = '', icon = '' }) {
@@ -127,13 +207,13 @@ test('launch 快捷方式解析、参数合并/剥离与 Windows/Linux 自愈可
       }
     };
 
-    const res = await ensureDesktopLaunchConfig({
+    const res = await assertSingleRead(lnkPath, () => ensureDesktopLaunchConfig({
       platform: 'win32',
       home: dir,
-      env: { ...process.env, APPDATA: join(dir, 'AppData', 'Roaming') },
+      env: isolatedHomeEnv(dir),
       stateFile,
       execPowerShell,
-    });
+    }));
     assert.equal(res.configured, true);
     assert.equal(res.repaired, true);
     assert.equal(updates.length, 1);
@@ -210,23 +290,18 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
   );
 
   const silentLogger = { log: () => {}, warn: () => {}, error: () => {} };
-  const isolatedEnv = {
-    ...process.env,
-    USERPROFILE: home,
-    HOME: home,
-    APPDATA: join(home, 'AppData', 'Roaming'),
-    LOCALAPPDATA: join(home, 'AppData', 'Local'),
-  };
+  const isolatedEnv = isolatedHomeEnv(home);
   let sidecarChild = null;
 
   try {
-    const installRes = await installPlugin({
+    const avatarPath = fileURLToPath(new URL('assets/characters/web/avatar.webp', ROOT));
+    const installRes = await assertSingleRead(avatarPath, () => installPlugin({
       rootDir: ROOT,
       home,
       platform: 'win32',
       env: isolatedEnv,
       logger: silentLogger,
-    });
+    }));
     assert.equal(installRes.installed, true);
 
     const paths = getPluginPaths({ home, env: isolatedEnv });
@@ -252,7 +327,6 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
     assert.equal(status.launch.configured, true);
 
     // 验证 sidecars/theme/main.mjs 在真实 Node 子进程与回退 HTTP UI 服务模式下正常启动（port=0 动态分配）和响应
-    let sidecarStderr = '';
     sidecarChild = spawn(process.execPath, [paths.sidecarEntryFile], {
       cwd: paths.sidecarDir,
       env: {
@@ -261,10 +335,7 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
         ANTIGRAVITY_SIDECAR_UI_TOKEN: 'test-token-123',
         ANTIGRAVITY_EXECUTABLE_DATA_DIR: paths.dataDir,
       },
-      stdio: ['ignore', 'ignore', 'pipe'],
-    });
-    sidecarChild.stderr.on('data', (chunk) => {
-      sidecarStderr += chunk.toString('utf8');
+      stdio: ['ignore', 'ignore', 'inherit'],
     });
 
     const deadline = Date.now() + 4000;
@@ -272,7 +343,7 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
     let stateJson = null;
     while (Date.now() < deadline) {
       if (sidecarChild.exitCode !== null) {
-        assert.fail(`Sidecar 子进程提前退出（exitCode=${sidecarChild.exitCode}）：${sidecarStderr}`);
+        assert.fail(`Sidecar 子进程提前退出（exitCode=${sidecarChild.exitCode}）`);
       }
       if (!webPort && existsSync(paths.statusFile)) {
         try {
@@ -443,10 +514,10 @@ test('回归测试：uninstallPlugin 先停进程再删目录、过期状态修�
       rootDir: ROOT,
       home,
       platform: 'win32',
-      env: { ...process.env, USERPROFILE: home, APPDATA: join(home, 'AppData', 'Roaming') },
+      env: isolatedHomeEnv(home),
       logger: silentLogger,
     });
-    const paths = getPluginPaths({ home });
+    const paths = getPluginPaths({ home, env: isolatedHomeEnv(home) });
     writeFileSync(paths.statusFile, JSON.stringify({ state: 'active', attachedCount: 2 }), 'utf8');
     writeFileSync(paths.pidFile, '99999999\n', 'utf8');
     const staleStatus = getPluginStatus({ home, platform: 'win32', env: { USERPROFILE: home } });
@@ -455,7 +526,6 @@ test('回归测试：uninstallPlugin 先停进程再删目录、过期状态修�
     assert.equal(staleStatus.integration.attachedCount, 0);
 
     dummySidecar = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
-    const exitPromise = new Promise((resolveExit) => dummySidecar.once('exit', resolveExit));
     writeFileSync(paths.pidFile, `${dummySidecar.pid}\n`, 'utf8');
     writeFileSync(paths.statusFile, JSON.stringify({ state: 'active', attachedCount: 1 }), 'utf8');
     const liveStatus = getPluginStatus({ home, platform: 'win32', env: { USERPROFILE: home } });
@@ -465,11 +535,11 @@ test('回归测试：uninstallPlugin 先停进程再删目录、过期状态修�
     const unRes = await uninstallPlugin({
       home,
       platform: 'win32',
-      env: { ...process.env, USERPROFILE: home, APPDATA: join(home, 'AppData', 'Roaming') },
+      env: isolatedHomeEnv(home),
       portFile: join(dir, 'missing-port'),
       logger: silentLogger,
     });
-    await exitPromise;
+    await waitForExit(dummySidecar);
     assert.equal(unRes.removedPluginDir, true);
     assert.equal(existsSync(paths.pluginDir), false);
     assert.equal(existsSync(paths.pidFile), false);
@@ -519,13 +589,7 @@ test('回归测试：launch 解析边界、Sidecar 空 token 保护/端口冲突
 
   const dir = mkdtempSync(join(tmpdir(), 'dxl-plugin-hardening-'));
   const home = join(dir, 'home');
-  const isolatedEnv = {
-    ...process.env,
-    USERPROFILE: home,
-    HOME: home,
-    APPDATA: join(home, 'AppData', 'Roaming'),
-    LOCALAPPDATA: join(home, 'AppData', 'Local'),
-  };
+  const isolatedEnv = isolatedHomeEnv(home);
   let occupant = null;
   let sidecarEmptyToken = null;
   let sidecarPortBusy = null;
@@ -646,7 +710,6 @@ test('回归测试：launch 解析边界、Sidecar 空 token 保护/端口冲突
       }
       await new Promise((r) => setTimeout(r, 40));
     }
-    const realExitP = new Promise((r) => sidecarReal.once('exit', r));
     const unRes = await uninstallPlugin({
       home,
       platform: 'win32',
@@ -654,7 +717,7 @@ test('回归测试：launch 解析边界、Sidecar 空 token 保护/端口冲突
       portFile: join(dir, 'missing-port'),
       logger: silentLogger,
     });
-    await realExitP;
+    await waitForExit(sidecarReal);
     sidecarReal = null;
     assert.equal(unRes.removedPluginDir, true);
     assert.equal(existsSync(paths.sidecarPidFile), false);
@@ -664,6 +727,7 @@ test('回归测试：launch 解析边界、Sidecar 空 token 保护/端口冲突
       if (proc && proc.exitCode === null) {
         try {
           proc.kill('SIGKILL');
+          await waitForExit(proc);
         } catch {}
       }
     }
@@ -819,12 +883,11 @@ test('agy-switch gui_config.json 参数探测、合并、损坏防护、ABV_DATA
   }
 });
 
-test('Sidecar 运行期间监控并自愈 agy-switch gui_config.json 覆盖写，卸载时精准还原', async () => {
+test('Sidecar 冷却期复用扫描，定向修复延迟创建及覆盖的 agy-switch 配置，卸载时精准还原', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dxl-agyswitch-e2e-'));
   const home = join(dir, 'home');
   const agyDir = join(home, '.antigravity_tools');
   const cfgPath = join(agyDir, 'gui_config.json');
-  mkdirSync(agyDir, { recursive: true });
   mkdirSync(join(home, '.gemini', 'config'), { recursive: true });
   mkdirSync(join(home, 'Desktop'), { recursive: true });
 
@@ -840,20 +903,8 @@ test('Sidecar 运行期间监控并自愈 agy-switch gui_config.json 覆盖写�
       args: '--remote-debugging-port=0 --remote-debugging-address=127.0.0.1',
     }),
   );
-  writeFileSync(
-    cfgPath,
-    JSON.stringify({ language: 'zh', antigravity_args: null }, null, 2),
-    'utf8',
-  );
 
-  const isolatedEnv = {
-    ...process.env,
-    USERPROFILE: home,
-    HOME: home,
-    APPDATA: join(home, 'AppData', 'Roaming'),
-    LOCALAPPDATA: join(home, 'AppData', 'Local'),
-  };
-  delete isolatedEnv.ABV_DATA_DIR;
+  const isolatedEnv = isolatedHomeEnv(home);
 
   const silentLogger = { log: () => {}, warn: () => {}, error: () => {} };
   let sidecarChild = null;
@@ -866,14 +917,27 @@ test('Sidecar 运行期间监控并自愈 agy-switch gui_config.json 覆盖写�
       env: isolatedEnv,
       logger: silentLogger,
     });
-    assert.equal(installRes.launch.agySwitch.detected, true);
-    assert.equal(installRes.launch.agySwitch.configured, true);
-    assert.deepEqual(JSON.parse(readFileSync(cfgPath, 'utf8')).antigravity_args, [
-      DEBUG_PORT_FLAG,
-      DEBUG_ADDRESS_FLAG,
-    ]);
+    assert.equal(installRes.launch.agySwitch.detected, false);
 
     const paths = getPluginPaths({ home, env: isolatedEnv });
+    // 仅记录临时安装副本的全量启动检查，实际修复仍由原模块执行。
+    const scanLog = join(dir, 'scans.log');
+    const launchModule = join(paths.pluginDir, 'src', 'launch.js');
+    fs.renameSync(launchModule, join(paths.pluginDir, 'src', 'launch-original.js'));
+    writeFileSync(launchModule, `
+      import { appendFileSync } from 'node:fs';
+      import * as launch from './launch-original.js';
+      export * from './launch-original.js';
+      export async function ensureDesktopLaunchConfig(options) {
+        const result = await launch.ensureDesktopLaunchConfig(options);
+        appendFileSync(${JSON.stringify(scanLog)}, 'ensure\\n');
+        return result;
+      }
+      export function inspectDesktopLaunch(options) {
+        appendFileSync(${JSON.stringify(scanLog)}, 'inspect\\n');
+        return launch.inspectDesktopLaunch(options);
+      }
+    `);
     sidecarChild = spawn(process.execPath, [paths.sidecarEntryFile], {
       cwd: paths.sidecarDir,
       env: {
@@ -891,7 +955,7 @@ test('Sidecar 运行期间监控并自愈 agy-switch gui_config.json 覆盖写�
       if (existsSync(paths.statusFile)) {
         try {
           const st = JSON.parse(readFileSync(paths.statusFile, 'utf8'));
-          if (Number.isInteger(st.webPort) && st.webPort > 0 && st.agySwitchDetected) {
+          if (Number.isInteger(st.webPort) && st.webPort > 0 && existsSync(scanLog)) {
             webPort = st.webPort;
             break;
           }
@@ -899,30 +963,49 @@ test('Sidecar 运行期间监控并自愈 agy-switch gui_config.json 覆盖写�
       }
       await new Promise((r) => setTimeout(r, 60));
     }
-    assert.ok(webPort, 'Sidecar 应在启动后上报 agySwitchDetected 状态');
+    assert.ok(webPort, 'Sidecar 应完成首轮扫描并发布面板端口');
 
-    const stateRes = await fetch(`http://127.0.0.1:${webPort}/api/state`);
-    assert.equal(stateRes.status, 200);
-    const stateBody = await stateRes.json();
-    assert.equal(stateBody.status.agySwitchDetected, true);
-    assert.equal(stateBody.status.agySwitchConfigured, true);
+    const base = `http://127.0.0.1:${webPort}`;
+    const post = async (path, body = {}) => {
+      const res = await fetch(base + path, {
+        method: 'POST',
+        headers: { 'x-sidecar-token': 'e2e-token', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    await post('/api/settings', { avatar: false });
+    await post('/api/repair-launch');
+    assert.equal(readFileSync(scanLog, 'utf8'), 'ensure\nensure\n', '仅强制修复应绕过冷却期');
+    const statusBefore = readFileSync(paths.statusFile, 'utf8');
+    await post('/api/repair-launch');
+    assert.equal(readFileSync(paths.statusFile, 'utf8'), statusBefore, '相同状态应保留 checkedAt');
 
-    // 模拟 agy-switch-desktop 保存设置时将 antigravity_args 覆盖回 null
-    writeFileSync(cfgPath, JSON.stringify({ language: 'zh', antigravity_args: null }, null, 2), 'utf8');
+    const fixedTime = new Date(2020, 0, 1);
+    fs.utimesSync(paths.panelHtmlFile, fixedTime, fixedTime);
+    const firstPage = await (await fetch(base)).text();
+    writeFileSync(paths.panelHtmlFile, '<p>Updated</p>');
+    fs.utimesSync(paths.panelHtmlFile, fixedTime, fixedTime);
+    assert.equal(await (await fetch(base)).text(), firstPage);
+    fs.utimesSync(paths.panelHtmlFile, new Date(), new Date());
+    assert.equal(await (await fetch(base)).text(), '<p>Updated</p>');
 
-    const healDeadline = Date.now() + 5000;
-    let healed = false;
-    while (Date.now() < healDeadline) {
-      try {
-        const cur = JSON.parse(readFileSync(cfgPath, 'utf8'));
-        if (Array.isArray(cur.antigravity_args) && cur.antigravity_args.includes(DEBUG_PORT_FLAG)) {
-          healed = true;
-          break;
-        }
-      } catch {}
-      await new Promise((r) => setTimeout(r, 80));
+    mkdirSync(agyDir);
+    for (const language of ['zh', 'en']) {
+      writeFileSync(cfgPath, JSON.stringify({ language, antigravity_args: null }));
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !inspectAgySwitchLaunch({ home, env: isolatedEnv }).configured) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      assert.deepEqual(JSON.parse(readFileSync(cfgPath, 'utf8')), {
+        language, antigravity_args: [DEBUG_PORT_FLAG, DEBUG_ADDRESS_FLAG],
+      });
     }
-    assert.equal(healed, true, 'Sidecar 应通过 fs.watch 在 antigravity_args 被覆写后自动自愈补回');
+    const { status } = await (await fetch(base + '/api/state')).json();
+    assert.equal(status.agySwitchDetected, true);
+    assert.equal(status.agySwitchConfigured, true);
+    assert.equal(readFileSync(scanLog, 'utf8'), 'ensure\nensure\nensure\n');
 
     sidecarChild.kill('SIGTERM');
     await new Promise((r) => sidecarChild.once('exit', r));

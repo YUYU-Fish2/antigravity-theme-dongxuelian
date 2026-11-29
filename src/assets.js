@@ -40,11 +40,22 @@ export function encodeWebpDataUri(bytes, label = 'asset') {
 }
 
 /**
- * 读取并编码全部运行期 WebP 资源。
+ * 读取并编码运行期 WebP 资源（可通过 `includeAvatar: false` 跳过头像读取与 Base64 编码）。
+ * @param {string|URL} [rootDir]
+ * @param {object} [options]
+ * @param {boolean} [options.includeAvatar]
  */
-export function loadThemeAssets(rootDir = DEFAULT_ROOT) {
+export function loadThemeAssets(rootDir = DEFAULT_ROOT, { includeAvatar = true } = {}) {
   const result = {};
   for (const [key, spec] of Object.entries(ASSET_SPECS)) {
+    if (key === 'avatar' && !includeAvatar) {
+      result[key] = {
+        bytes: Buffer.alloc(0),
+        size: 0,
+        dataUri: '',
+      };
+      continue;
+    }
     const fileUrl = rootDir instanceof URL ? new URL(spec.relPath, rootDir) : join(rootDir, spec.relPath);
     const bytes = readFileSync(fileUrl);
     if (bytes.length >= spec.budget) {
@@ -63,7 +74,7 @@ export function loadThemeAssets(rootDir = DEFAULT_ROOT) {
  * 读取样式模板并内联纸纹与抱书场景资源，生成完整注入 CSS。
  */
 export function buildThemeCss({ rootDir = DEFAULT_ROOT, cssPath, assets } = {}) {
-  const resolvedAssets = assets ?? loadThemeAssets(rootDir);
+  const resolvedAssets = assets ?? loadThemeAssets(rootDir, { includeAvatar: false });
   const resolvedCssPath =
     cssPath ??
     (rootDir instanceof URL ? new URL('src/theme.css', rootDir) : join(rootDir, 'src/theme.css'));

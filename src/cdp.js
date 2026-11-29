@@ -239,6 +239,7 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
 
   let observer = null;
   let i18nCtrl = CFG.enableI18n ? createI18nController(CFG.i18nDict, CFG.version, restoreI18nDom) : null;
+  let restoredI18nBody = null;
   CFG.i18nDict = null;
   const cssSig = CFG.version + ':' + CFG.cssText.length;
   let cachedStage = null;
@@ -490,7 +491,8 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
   const syncI18n = () => {
     if (i18nCtrl) {
       i18nCtrl.ensureStarted();
-    } else if (document.body) {
+    } else if (document.body && restoredI18nBody !== document.body) {
+      restoredI18nBody = document.body;
       restoreI18nDom(document.body);
     }
   };
@@ -556,12 +558,31 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
     return false;
   };
 
+  const restoreAddedNodesIfI18nOff = (mutations) => {
+    if (i18nCtrl || !Array.isArray(mutations)) return;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (!m || m.type !== 'childList' || !m.addedNodes || m.addedNodes.length === 0) continue;
+      for (let j = 0; j < m.addedNodes.length; j++) {
+        const node = m.addedNodes[j];
+        if (!node) continue;
+        if (node.nodeType === 1) {
+          restoreI18nDom(node);
+        } else if (node.nodeType === 3 && node.parentElement) {
+          restoreI18nDom(node.parentElement);
+        }
+      }
+    }
+  };
+
   const ensureObserver = () => {
     const target = document.body || document.documentElement;
     if (!target) return;
     if (!observer && typeof MutationObserver === 'function') {
       observer = new MutationObserver((mutations) => {
-        if (!mutating && shouldScheduleForMutations(mutations)) {
+        if (mutating) return;
+        restoreAddedNodesIfI18nOff(mutations);
+        if (shouldScheduleForMutations(mutations)) {
           scheduleApply();
         }
       });
@@ -584,6 +605,7 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
     cachedStage = null;
     cachedAvatar = null;
     cachedAvatarInPrimary = false;
+    restoredI18nBody = null;
     if (observer) {
       observer.disconnect();
       observer = null;

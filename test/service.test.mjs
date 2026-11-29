@@ -241,6 +241,9 @@ function createWindowsExecMock({ failTaskRegister = false, onStartTask = null } 
         }
         state.taskRegistered = true;
         state.taskScript = script;
+        if (script.includes('Remove-ItemProperty')) {
+          state.regValue = null;
+        }
         return { stdout: '', stderr: '' };
       }
       if (script.includes('Start-ScheduledTask')) {
@@ -252,11 +255,24 @@ function createWindowsExecMock({ failTaskRegister = false, onStartTask = null } 
         throw new Error('Task start skipped (mock)');
       }
       if (script.includes('Unregister-ScheduledTask')) {
-        if (!state.taskRegistered) {
-          return { stdout: '', stderr: '' };
+        let out = '';
+        if (state.taskRegistered) {
+          state.taskRegistered = false;
+          out += 'TASK_REMOVED\r\n';
         }
-        state.taskRegistered = false;
-        return { stdout: 'TASK_REMOVED\r\n', stderr: '' };
+        if (script.includes('REG_REMOVED')) {
+          if (state.regValue) {
+            out += 'REG_REMOVED\r\n';
+          }
+          state.regValue = null;
+        }
+        return { stdout: out, stderr: '' };
+      }
+      if (script.includes('Get-ScheduledTask') && script.includes('REG:PRESENT')) {
+        let out = '';
+        if (state.taskRegistered) out += 'TASK:Ready\r\n';
+        if (state.regValue) out += 'REG:PRESENT\r\n';
+        return { stdout: out, stderr: '' };
       }
       if (script.includes('Get-ScheduledTask')) {
         return { stdout: state.taskRegistered ? 'Ready\r\n' : '', stderr: '' };

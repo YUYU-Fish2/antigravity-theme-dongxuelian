@@ -361,13 +361,13 @@ export class CdpSession {
   }
 
   /**
-   * 发送 CDP 命令并等待响应。
+   * 发送已预序列化的 `params` JSON 片段，避免大脚本文本在同一批次内被反复 `JSON.stringify`。
    * @param {string} method
-   * @param {Record<string, any>} [params]
+   * @param {string} [rawParamsJson]
    * @param {number} [timeoutMs]
    * @returns {Promise<any>}
    */
-  send(method, params = {}, timeoutMs = this.timeoutMs) {
+  sendRaw(method, rawParamsJson = '{}', timeoutMs = this.timeoutMs) {
     if (!this.ws || this.closed || this.ws.readyState !== 1) {
       return Promise.reject(new Error(`CDP 会话未连接或已关闭，无法执行 ${method}`));
     }
@@ -380,13 +380,51 @@ export class CdpSession {
 
       this.pending.set(id, { method, resolve, reject, timer });
       try {
-        this.ws.send(JSON.stringify({ id, method, params }));
+        this.ws.send(`{"id":${id},"method":${JSON.stringify(method)},"params":${rawParamsJson}}`);
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
         reject(err);
       }
     });
+  }
+
+  /**
+   * 发送 CDP 命令并等待响应。
+   * @param {string} method
+   * @param {Record<string, any>} [params]
+   * @param {number} [timeoutMs]
+   * @returns {Promise<any>}
+   */
+  send(method, params = {}, timeoutMs = this.timeoutMs) {
+    let rawParamsJson;
+    try {
+      rawParamsJson = JSON.stringify(params);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    return this.sendRaw(method, rawParamsJson, timeoutMs);
+  }
+
+  /**
+   * 使用已通过 `JSON.stringify` 转义的表达式字面量执行 `Runtime.evaluate`。
+   * @param {string} escapedExpressionJson
+   * @param {object} [options]
+   * @param {boolean} [options.awaitPromise]
+   * @param {boolean} [options.returnByValue]
+   * @returns {Promise<any>}
+   */
+  async evaluateRaw(escapedExpressionJson, { awaitPromise = true, returnByValue = true } = {}) {
+    const res = await this.sendRaw(
+      'Runtime.evaluate',
+      `{"expression":${escapedExpressionJson},"awaitPromise":${awaitPromise ? 'true' : 'false'},"returnByValue":${returnByValue ? 'true' : 'false'}}`,
+    );
+    if (res?.exceptionDetails) {
+      const ex = res.exceptionDetails;
+      const detail = ex.exception?.description || ex.text || 'Runtime.evaluate 执行异常';
+      throw new Error(detail);
+    }
+    return res?.result?.value;
   }
 
   /**
@@ -398,17 +436,7 @@ export class CdpSession {
    * @returns {Promise<any>}
    */
   async evaluate(expression, { awaitPromise = true, returnByValue = true } = {}) {
-    const res = await this.send('Runtime.evaluate', {
-      expression,
-      awaitPromise,
-      returnByValue,
-    });
-    if (res?.exceptionDetails) {
-      const ex = res.exceptionDetails;
-      const detail = ex.exception?.description || ex.text || 'Runtime.evaluate 执行异常';
-      throw new Error(detail);
-    }
-    return res?.result?.value;
+    return this.evaluateRaw(JSON.stringify(expression), { awaitPromise, returnByValue });
   }
 
   /**

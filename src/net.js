@@ -92,11 +92,17 @@ function encodeClientFrame(opcode, payload) {
     frame[1] = 0x80 | 127;
     frame.writeBigUInt64BE(BigInt(len), 2);
   }
-  // RFC 6455 要求客户端帧必须掩码
+  // RFC 6455 要求客户端帧必须掩码；按 32 位整字异或处理大帧以降低 CPU 耗时
   const mask = randomBytes(4);
   mask.copy(frame, headerLen);
   const offset = headerLen + 4;
-  for (let i = 0; i < len; i++) {
+  const maskU32 = mask.readUInt32LE(0);
+  const alignedEnd = len & ~3;
+  let i = 0;
+  for (; i < alignedEnd; i += 4) {
+    frame.writeUInt32LE((payload.readUInt32LE(i) ^ maskU32) >>> 0, offset + i);
+  }
+  for (; i < len; i++) {
     frame[offset + i] = payload[i] ^ mask[i & 3];
   }
   return frame;

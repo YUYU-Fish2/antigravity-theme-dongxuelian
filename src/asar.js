@@ -1,8 +1,12 @@
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
   copyFileSync,
   existsSync,
+  fstatSync,
+  openSync,
   readFileSync,
+  readSync,
   renameSync,
   writeFileSync,
 } from 'node:fs';
@@ -79,6 +83,83 @@ export function parseAsarArchive(buffer) {
     throw new Error('无效的 ASAR 目录头：缺少 files 根节点。');
   }
   return { header, dataStart, buffer };
+}
+
+function readExactFromFd(fd, length, position) {
+  const buf = Buffer.allocUnsafe(length);
+  let bytesRead = 0;
+  while (bytesRead < length) {
+    const n = readSync(fd, buf, bytesRead, length - bytesRead, position + bytesRead);
+    if (n <= 0) {
+      throw new Error('ASAR 文件读取提前结束（内容不完整）。');
+    }
+    bytesRead += n;
+  }
+  return buf;
+}
+
+function parseAsarHeaderFromFd(fd, fileSize) {
+  if (fileSize < 16) {
+    throw new Error('无效的 ASAR 文件：体积过小。');
+  }
+  const prefix = readExactFromFd(fd, 16, 0);
+  const sizePickleLen = prefix.readUInt32LE(0);
+  const headerSize = prefix.readUInt32LE(4);
+  const jsonLen = prefix.readUInt32LE(12);
+  const dataStart = 8 + headerSize;
+  if (sizePickleLen !== 4 || headerSize < 8 || dataStart > fileSize || 16 + jsonLen > dataStart) {
+    throw new Error('无效的 ASAR 文件：Chromium Pickle 头部格式异常。');
+  }
+  let header;
+  try {
+    const jsonBuf = readExactFromFd(fd, jsonLen, 16);
+    header = JSON.parse(jsonBuf.toString('utf8'));
+  } catch (err) {
+    throw new Error(`解析 ASAR 目录头 JSON 失败：${err.message}`);
+  }
+  if (!header || typeof header !== 'object' || !header.files || typeof header.files !== 'object') {
+    throw new Error('无效的 ASAR 目录头：缺少 files 根节点。');
+  }
+  return { header, dataStart, fileSize };
+}
+
+function validateAsarHeaderBounds(node, dataStart, fileSize, prefix = '') {
+  for (const [name, child] of Object.entries(node.files || {})) {
+    const childPath = prefix ? `${prefix}/${name}` : name;
+    if (child && child.files) {
+      validateAsarHeaderBounds(child, dataStart, fileSize, childPath);
+      continue;
+    }
+    if (child?.unpacked || typeof child?.link === 'string') {
+      continue;
+    }
+    const offset = Number(child?.offset);
+    const size = Number(child?.size);
+    if (!Number.isFinite(offset) || !Number.isFinite(size) || offset < 0 || size < 0) {
+      throw new Error(`ASAR 条目偏移或大小无效：${childPath}`);
+    }
+    if (dataStart + offset + size > fileSize) {
+      throw new Error(`ASAR 条目超出文件范围：${childPath}`);
+    }
+  }
+}
+
+function readAsarEntryFromFd(fd, headerInfo, relPath) {
+  const node = findAsarFileNode(headerInfo.header, relPath);
+  if (!node || node.unpacked || typeof node.link === 'string') {
+    return null;
+  }
+  const offset = Number(node.offset);
+  const size = Number(node.size);
+  if (!Number.isFinite(offset) || !Number.isFinite(size) || offset < 0 || size < 0) {
+    throw new Error(`ASAR 条目偏移或大小无效：${relPath}`);
+  }
+  const start = headerInfo.dataStart + offset;
+  if (start + size > headerInfo.fileSize) {
+    throw new Error(`ASAR 条目超出文件范围：${relPath}`);
+  }
+  if (size === 0) return Buffer.alloc(0);
+  return readExactFromFd(fd, size, start);
 }
 
 function normalizeAsarEntryPath(rawPath) {
@@ -225,6 +306,9 @@ export function buildAsarArchive(archive, overrides = new Map()) {
         throw new Error(`ASAR 覆盖路径冲突：中间节点「${part}」不是目录（${entryPath}）`);
       }
     }
+    if (Object.hasOwn(dirNode.files, fileName) && dirNode.files[fileName].files) {
+      throw new Error(`ASAR 覆盖路径冲突：目标「${entryPath}」是目录`);
+    }
     const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
     dirNode.files[fileName] = {
       size: buf.length,
@@ -316,7 +400,13 @@ export function buildAsarHookModuleSource() {
   return [
     "'use strict';",
     "const { webContents } = require('electron');",
-    `const payloadScript = require('./${ASAR_PAYLOAD_FILENAME}');`,
+    'let cachedPayloadScript = null;',
+    'function getPayloadScript() {',
+    '  if (cachedPayloadScript === null) {',
+    `    cachedPayloadScript = require('./${ASAR_PAYLOAD_FILENAME}');`,
+    '  }',
+    '  return cachedPayloadScript;',
+    '}',
     '',
     isAntigravityAppUrl.toString(),
     '',
@@ -327,16 +417,45 @@ export function buildAsarHookModuleSource() {
     "  if (typeof contents.getType === 'function' && contents.getType() === 'webview') {",
     '    return;',
     '  }',
+    '  let docGen = 0;',
+    '  let injectedGen = -1;',
+    '  let inFlightGen = -1;',
+    '  let retryPending = false;',
+    '  const bumpDoc = () => {',
+    '    docGen += 1;',
+    '    retryPending = false;',
+    '  };',
     '  const tryInject = () => {',
     '    if (contents.isDestroyed?.()) return;',
     "    const currentUrl = typeof contents.getURL === 'function' ? contents.getURL() : '';",
     '    if (!isAntigravityAppUrl(currentUrl)) return;',
+    '    const gen = docGen;',
+    '    if (injectedGen === gen) return;',
+    '    if (inFlightGen === gen) {',
+    '      retryPending = true;',
+    '      return;',
+    '    }',
+    '    inFlightGen = gen;',
+    '    retryPending = false;',
     '    try {',
-    '      Promise.resolve(contents.executeJavaScript(payloadScript, false)).catch(() => {});',
+    '      Promise.resolve(contents.executeJavaScript(getPayloadScript(), false))',
+    '        .then(() => {',
+    '          if (docGen === gen) injectedGen = gen;',
+    '        })',
+    '        .catch(() => {})',
+    '        .finally(() => {',
+    '          if (inFlightGen === gen) inFlightGen = -1;',
+    '          if (retryPending && docGen === gen && injectedGen !== gen) {',
+    '            retryPending = false;',
+    '            tryInject();',
+    '          }',
+    '        });',
     '    } catch {',
+    '      if (inFlightGen === gen) inFlightGen = -1;',
     '      // 忽略页面关闭/重构时的执行异常',
     '    }',
     '  };',
+    "  contents.on('did-navigate', bumpDoc);",
     "  contents.on('dom-ready', tryInject);",
     "  contents.on('did-finish-load', tryInject);",
     "  contents.on('did-navigate-in-page', tryInject);",
@@ -440,8 +559,15 @@ function writeAsarSafely(asarPath, nextBuffer) {
   const tmpPath = join(dir, `.dxl-app-${process.pid}-${Date.now()}.tmp`);
   try {
     writeFileSync(tmpPath, nextBuffer);
-    // 回读校验一次 Pickle 头部与全部文件边界，确保落盘内容完整
-    parseAsarArchive(readFileSync(tmpPath));
+    // 仅按范围回读 Pickle 头部并核验全部条目边界，避免整包读回造成双倍内存峰值
+    const fd = openSync(tmpPath, 'r');
+    try {
+      const fileSize = fstatSync(fd).size;
+      const headerInfo = parseAsarHeaderFromFd(fd, fileSize);
+      validateAsarHeaderBounds(headerInfo.header, headerInfo.dataStart, fileSize);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmpPath, asarPath);
   } catch (err) {
     unlinkQuietly(tmpPath);
@@ -451,6 +577,7 @@ function writeAsarSafely(asarPath, nextBuffer) {
 
 /**
  * 查询指定（或自动发现的）`app.asar` 当前是否已打入冬雪莲直注补丁。
+ * 仅按范围读取 Pickle 头部与目标元信息条目，避免将整包读入内存。
  * @param {object} [options]
  */
 export function getAppAsarStatus(options = {}) {
@@ -466,11 +593,30 @@ export function getAppAsarStatus(options = {}) {
     };
   }
   try {
-    const archive = parseAsarArchive(readFileSync(foundPath));
-    const { mainEntry, appVersion } = readAsarPackageMeta(archive);
-    const { metaEntry } = getHookModulePath(mainEntry);
-    const mainBuf = readAsarEntryBuffer(archive, mainEntry);
-    const metaBuf = readAsarEntryBuffer(archive, metaEntry);
+    const fd = openSync(foundPath, 'r');
+    let mainBuf = null;
+    let metaBuf = null;
+    let appVersion = null;
+    try {
+      const fileSize = fstatSync(fd).size;
+      const headerInfo = parseAsarHeaderFromFd(fd, fileSize);
+      const pkgBuf = readAsarEntryFromFd(fd, headerInfo, 'package.json');
+      let mainEntry = 'dist/main.js';
+      if (pkgBuf) {
+        try {
+          const pkg = JSON.parse(pkgBuf.toString('utf8'));
+          mainEntry = normalizeAsarEntryPath(pkg.main || 'dist/main.js');
+          appVersion = pkg.version || null;
+        } catch {
+          mainEntry = 'dist/main.js';
+        }
+      }
+      const { metaEntry } = getHookModulePath(mainEntry);
+      mainBuf = readAsarEntryFromFd(fd, headerInfo, mainEntry);
+      metaBuf = readAsarEntryFromFd(fd, headerInfo, metaEntry);
+    } finally {
+      closeSync(fd);
+    }
     let meta = null;
     if (metaBuf) {
       try {

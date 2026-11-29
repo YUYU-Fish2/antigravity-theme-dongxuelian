@@ -34,6 +34,7 @@ body.theme-light {
   --dxl-border-control: #7D879B;
   --dxl-code-well: #F3F0E8;
   --dxl-border-warm: rgba(44, 66, 104, 0.13);
+  --dxl-paper-image: url("__DXL_PAPER_URI__");
 
   /* ---- Tailwind / shadcn 语义令牌 ---- */
   --background: #F7F3EB !important;
@@ -180,7 +181,7 @@ body.theme-light:not([data-has-browser-hole="true"]):not([data-has-drawer-browse
   background-color: #F7F3EB !important;
   background-image:
     linear-gradient(rgb(250 245 235 / 0.35), rgb(250 245 235 / 0.35)),
-    url("__DXL_PAPER_URI__") !important;
+    var(--dxl-paper-image) !important;
   background-repeat: repeat !important;
   background-size: auto, 640px 640px !important;
 }
@@ -207,7 +208,7 @@ body.theme-light:is([data-has-browser-hole="true"], [data-has-drawer-browser-hol
   background-color: #F7F3EB !important;
   background-image:
     linear-gradient(rgb(250 245 235 / 0.35), rgb(250 245 235 / 0.35)),
-    url("__DXL_PAPER_URI__") !important;
+    var(--dxl-paper-image) !important;
   background-repeat: repeat !important;
   background-size: auto, 640px 640px !important;
   background-attachment: fixed !important;

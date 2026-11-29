@@ -443,7 +443,7 @@ function readJsonQuietly(filePath) {
   }
 }
 
-function readStrictJsonObject(filePath) {
+export function readStrictJsonObject(filePath) {
   if (isSymlinkQuietly(filePath) || isSymlinkQuietly(dirname(filePath))) {
     return { ok: false, error: 'symlink' };
   }
@@ -453,8 +453,8 @@ function readStrictJsonObject(filePath) {
       return { ok: false, error: 'invalid_root' };
     }
     return { ok: true, value: parsed };
-  } catch {
-    return { ok: false, error: 'invalid_json' };
+  } catch (err) {
+    return { ok: false, error: err.code === 'ENOENT' ? 'missing' : 'invalid_json' };
   }
 }
 
@@ -639,26 +639,30 @@ export async function removeAgySwitchLaunchConfig({ stateFile } = {}) {
   return { revertedCount };
 }
 
+function scanWindowsDesktopShortcuts({ home, env }) {
+  const entrypoints = [];
+  const updates = [];
+  for (const path of iterLnkFiles(getWindowsShortcutRoots({ home, env }))) {
+    try {
+      const info = parseLnkBuffer(readFileSync(path));
+      if (!isAntigravityDesktopShortcut(path, info)) continue;
+      entrypoints.push(path);
+      const { args, added } = mergeDebugArguments(info.args || '');
+      if (added.length) updates.push({ path, args, added });
+    } catch {
+      // 忽略无权限或损坏的快捷方式
+    }
+  }
+  return { configured: entrypoints.length > 0 && updates.length === 0, supported: true, entrypoints, updates };
+}
+
 function inspectNativeDesktopLaunch({
   platform = process.platform,
   home = homedir(),
   env = process.env,
 } = {}) {
   if (platform === 'win32') {
-    const entrypoints = [];
-    let allReady = true;
-    for (const lnk of iterLnkFiles(getWindowsShortcutRoots({ home, env }))) {
-      try {
-        const info = parseLnkBuffer(readFileSync(lnk));
-        if (!isAntigravityDesktopShortcut(lnk, info)) continue;
-        entrypoints.push(lnk);
-        const { hasPort, hasAddress } = hasDebugFlags(info.args || '');
-        if (!hasPort || !hasAddress) allReady = false;
-      } catch {
-        // 忽略无权限或损坏的快捷方式
-      }
-    }
-    return { configured: entrypoints.length > 0 && allReady, supported: true, entrypoints };
+    return scanWindowsDesktopShortcuts({ home, env });
   }
 
   if (platform === 'linux') {
@@ -693,8 +697,9 @@ export function inspectDesktopLaunch({
   const agySwitch = inspectAgySwitchLaunch({ home, env });
   const agySwitchReady = !agySwitch.detected || agySwitch.configured;
   return {
-    ...nativeStatus,
     configured: nativeStatus.supported ? nativeStatus.configured && agySwitchReady : false,
+    supported: nativeStatus.supported,
+    entrypoints: nativeStatus.entrypoints,
     agySwitch,
   };
 }
@@ -719,24 +724,8 @@ export async function ensureDesktopLaunchConfig({
 
   if (!nativeStatus.configured) {
     if (platform === 'win32') {
-      const updates = [];
-      entrypoints = [];
-      for (const lnk of iterLnkFiles(getWindowsShortcutRoots({ home, env }))) {
-        try {
-          const info = parseLnkBuffer(readFileSync(lnk));
-          if (!isAntigravityDesktopShortcut(lnk, info)) continue;
-          entrypoints.push(lnk);
-          const merged = mergeDebugArguments(info.args || '');
-          if (merged.added.length > 0) {
-            updates.push({ path: lnk, args: merged.args, added: merged.added });
-          }
-        } catch {
-          // 跳过不可读快捷方式
-        }
-      }
-      if (updates.length === 0) {
-        desktopConfigured = entrypoints.length > 0;
-      } else {
+      const { updates } = nativeStatus;
+      if (updates.length > 0) {
         try {
           await execPowerShell(updates.map(({ path, args }) => ({ path, args })));
           if (stateFile) {
@@ -829,6 +818,7 @@ export async function ensureDesktopLaunchConfig({
   const agySwitchReady = !agySwitch.detected || agySwitch.configured;
   return {
     configured: nativeStatus.supported ? desktopConfigured && agySwitchReady : false,
+    nativeConfigured: desktopConfigured,
     repaired: desktopRepaired || agySwitch.repaired,
     supported: nativeStatus.supported,
     entrypoints,

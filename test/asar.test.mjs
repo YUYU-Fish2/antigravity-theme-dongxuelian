@@ -26,6 +26,11 @@ import { parseCliArgs } from '../src/runner.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
+test('ASAR 重打包拒绝用文件覆盖目录，保留已有子文件', () => {
+  const archive = parseAsarArchive(createSyntheticAsar({ 'dist/child.js': 'keep' }));
+  assert.throws(() => buildAsarArchive(archive, new Map([['dist', Buffer.from('replacement')]])), /路径冲突/);
+});
+
 /** 在测试中构造最小可用的 Electron .asar 二进制缓冲，支持 unpacked 与 executable 条目 */
 function createSyntheticAsar(filesMap, { unpackedEntries = new Set(), executableEntries = new Set() } = {}) {
   const header = { files: {} };
@@ -345,10 +350,107 @@ test('回归测试：buildAsarArchive 校验非法偏移与路径节点冲突，
     /覆盖路径冲突/,
   );
 
-  // 3. 单行压缩 JS 仅含 "use strict"; 且无换行时，回退插在 "use strict"; 分号之后并保持可逆
+    // 3. 单行压缩 JS 仅含 "use strict"; 且无换行时，回退插在 "use strict"; 分号之后并保持可逆
   const minified = '"use strict";const electron_1=require("electron");console.log(1);';
   const patched = patchMainJsSource(minified);
   assert.ok(patched.startsWith('"use strict";'));
   assert.ok(patched.includes(`require('./${ASAR_HOOK_FILENAME}')`));
   assert.equal(unpatchMainJsSource(patched), minified);
+});
+
+test('ASAR 钩子延迟加载载荷并按顶层文档代次去重、支持失败重试与重载重注', async () => {
+  const { buildAsarHookModuleSource } = await import('../src/asar.js');
+  const hookSource = buildAsarHookModuleSource();
+  let payloadRequireCount = 0;
+  let shouldFailOnce = true;
+  const executed = [];
+  const listeners = new Map();
+  let currentUrl = 'https://127.0.0.1:53385/c/doc-1';
+
+  const mockContents = {
+    getType: () => 'window',
+    getURL: () => currentUrl,
+    isDestroyed: () => false,
+    on: (evt, fn) => {
+      if (!listeners.has(evt)) listeners.set(evt, []);
+      listeners.get(evt).push(fn);
+    },
+    emit: (evt, ...args) => {
+      for (const fn of listeners.get(evt) || []) fn(...args);
+    },
+    executeJavaScript: async (code) => {
+      if (shouldFailOnce) {
+        shouldFailOnce = false;
+        throw new Error('transient nav abort');
+      }
+      executed.push({ url: currentUrl, code });
+    },
+  };
+
+  const appListeners = {};
+  const hookMod = { exports: {} };
+  vm.runInNewContext(hookSource, {
+    module: hookMod,
+    exports: hookMod.exports,
+    URL,
+    Promise,
+    require: (id) => {
+      if (id === 'electron') return { webContents: { getAllWebContents: () => [] } };
+      if (id === `./${ASAR_PAYLOAD_FILENAME}`) {
+        payloadRequireCount += 1;
+        return '/*mock-payload*/';
+      }
+      throw new Error(`Unexpected require: ${id}`);
+    },
+  });
+
+  hookMod.exports.install({
+    on: (evt, fn) => {
+      appListeners[evt] = fn;
+    },
+  });
+  // 主进程启动阶段尚未出现窗口时，不应同步 require 载荷模块
+  assert.equal(payloadRequireCount, 0);
+
+  appListeners['web-contents-created']({}, mockContents);
+  // 首次 dom-ready 失败后，后续 did-finish-load 应自动重试成功
+  mockContents.emit('dom-ready');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(payloadRequireCount, 1);
+  assert.equal(executed.length, 0);
+
+  mockContents.emit('did-finish-load');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(executed.length, 1);
+
+  // 同文档重复 did-finish-load、SPA did-navigate-in-page 及未提交导航均不应重复注入
+  mockContents.emit('did-finish-load');
+  mockContents.emit('did-navigate-in-page');
+  mockContents.emit('did-start-navigation', {}, 'https://127.0.0.1:53385/cancelled', false, true);
+  mockContents.emit('did-navigate-in-page');
+  mockContents.emit('dom-ready');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(executed.length, 1);
+
+  // 主 frame 提交跨文档重载/跳转后应刷新文档代次并重新注入；且 dom-ready 在途时收到 did-finish-load，
+  // 若 dom-ready 失败会自动触发一次重试
+  currentUrl = 'https://127.0.0.1:53385/c/doc-2';
+  let rejectInFlight = null;
+  const origExec = mockContents.executeJavaScript;
+  mockContents.executeJavaScript = (code) =>
+    new Promise((res, rej) => {
+      if (!rejectInFlight) {
+        rejectInFlight = () => rej(new Error('in-flight failure'));
+        return;
+      }
+      Promise.resolve(origExec(code)).then(res, rej);
+    });
+  mockContents.emit('did-navigate');
+  mockContents.emit('dom-ready');
+  mockContents.emit('did-finish-load');
+  rejectInFlight();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(executed.length, 2);
+  assert.equal(executed[1].url, currentUrl);
+  assert.equal(payloadRequireCount, 1, '载荷模块应仅延迟加载一次并缓存复用');
 });

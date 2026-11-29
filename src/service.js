@@ -357,14 +357,14 @@ async function registerAutostart({
       '  $triggers = @($trigger, $eventTrigger)',
       '} catch {}',
       '$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)',
-      `Register-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -Action $action -Trigger $triggers -Settings $settings -Description 'Antigravity 冬雪莲主题后台守护' -Force | Out-Null`,
+      `Register-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -Action $action -Trigger $triggers -Settings $settings -Description 'Antigravity 冬雪莲主题后台守护' -Force -ErrorAction Stop | Out-Null`,
+      // 同一次 PowerShell 调用内顺带清理可能残留的降级 Run 键，并用 try/catch + exit 0 避免缺失键污染退出码
+      `try { Remove-ItemProperty -Path '${WINDOWS_REG_KEY_PS}' -Name '${WINDOWS_REG_VALUE}' -ErrorAction SilentlyContinue } catch {}`,
+      'exit 0',
     ].join('\n');
 
     try {
       await runPowerShell(taskPs, { execFileImpl });
-      // 若此前降级写过 Run 键则清理，避免登录时重复拉起
-      const cleanupRunPs = `Remove-ItemProperty -Path '${WINDOWS_REG_KEY_PS}' -Name '${WINDOWS_REG_VALUE}' -ErrorAction SilentlyContinue`;
-      await runPowerShell(cleanupRunPs, { execFileImpl }).catch(() => {});
     } catch {
       method = 'windows-registry-run';
       const regPs = [
@@ -451,37 +451,31 @@ async function unregisterAutostart({
   let removedAutostart = false;
 
   if (platform === 'win32') {
-    const taskPs = [
-      `$t = Get-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -ErrorAction SilentlyContinue`,
-      'if ($t) {',
-      `  Stop-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -ErrorAction SilentlyContinue`,
-      `  Unregister-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -Confirm:$false`,
-      "  Write-Output 'TASK_REMOVED'",
-      '}',
+    const cleanupPs = [
+      'try {',
+      `  $t = Get-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -ErrorAction SilentlyContinue`,
+      '  if ($t) {',
+      `    Stop-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -ErrorAction SilentlyContinue`,
+      `    Unregister-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -Confirm:$false`,
+      "    Write-Output 'TASK_REMOVED'",
+      '  }',
+      '} catch {}',
+      'try {',
+      `  $item = Get-ItemProperty -Path '${WINDOWS_REG_KEY_PS}' -Name '${WINDOWS_REG_VALUE}' -ErrorAction SilentlyContinue`,
+      '  if ($null -ne $item) {',
+      `    Remove-ItemProperty -Path '${WINDOWS_REG_KEY_PS}' -Name '${WINDOWS_REG_VALUE}' -ErrorAction SilentlyContinue`,
+      "    Write-Output 'REG_REMOVED'",
+      '  }',
+      '} catch {}',
+      'exit 0',
     ].join('\n');
     try {
-      const { stdout = '' } = await runPowerShell(taskPs, { execFileImpl });
-      if (stdout.includes('TASK_REMOVED')) {
+      const { stdout = '' } = await runPowerShell(cleanupPs, { execFileImpl });
+      if (stdout.includes('TASK_REMOVED') || stdout.includes('REG_REMOVED')) {
         removedAutostart = true;
       }
     } catch {
-      // 忽略计划任务查询/卸载异常并继续清理注册表
-    }
-
-    const regPs = [
-      `$item = Get-ItemProperty -Path '${WINDOWS_REG_KEY_PS}' -Name '${WINDOWS_REG_VALUE}' -ErrorAction SilentlyContinue`,
-      'if ($null -ne $item) {',
-      `  Remove-ItemProperty -Path '${WINDOWS_REG_KEY_PS}' -Name '${WINDOWS_REG_VALUE}' -ErrorAction SilentlyContinue`,
-      "  Write-Output 'REG_REMOVED'",
-      '}',
-    ].join('\n');
-    try {
-      const { stdout = '' } = await runPowerShell(regPs, { execFileImpl });
-      if (stdout.includes('REG_REMOVED')) {
-        removedAutostart = true;
-      }
-    } catch {
-      // 忽略注册表清理异常
+      // 忽略计划任务与注册表清理异常
     }
   } else if (platform === 'darwin') {
     const { plistFile } = getPlatformAutostartPaths({ platform, env, home });
@@ -518,30 +512,31 @@ async function queryAutostart({
     let taskRegistered = false;
     let taskState = null;
     let regRegistered = false;
+    const probePs = [
+      'try {',
+      `  $t = Get-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -ErrorAction SilentlyContinue`,
+      "  if ($t) { Write-Output ('TASK:' + $t.State) }",
+      '} catch {}',
+      'try {',
+      `  $item = Get-ItemProperty -Path '${WINDOWS_REG_KEY_PS}' -Name '${WINDOWS_REG_VALUE}' -ErrorAction SilentlyContinue`,
+      "  if ($null -ne $item) { Write-Output 'REG:PRESENT' }",
+      '} catch {}',
+      'exit 0',
+    ].join('\n');
     try {
-      const { stdout = '' } = await runPowerShell(
-        `$t = Get-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -ErrorAction SilentlyContinue; if ($t) { Write-Output $t.State }`,
-        { execFileImpl },
-      );
-      const trimmed = stdout.trim();
-      if (trimmed) {
-        taskRegistered = true;
-        taskState = trimmed;
+      const { stdout = '' } = await runPowerShell(probePs, { execFileImpl });
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith('TASK:')) {
+          taskRegistered = true;
+          taskState = line.slice(5).trim() || 'Ready';
+        } else if (line === 'REG:PRESENT' || line === 'PRESENT') {
+          regRegistered = true;
+        }
       }
     } catch {
-      // 忽略计划任务探测失败
-    }
-
-    try {
-      const { stdout = '' } = await runPowerShell(
-        `$item = Get-ItemProperty -Path '${WINDOWS_REG_KEY_PS}' -Name '${WINDOWS_REG_VALUE}' -ErrorAction SilentlyContinue; if ($null -ne $item) { Write-Output 'PRESENT' }`,
-        { execFileImpl },
-      );
-      if (stdout.includes('PRESENT')) {
-        regRegistered = true;
-      }
-    } catch {
-      // 忽略注册表探测失败
+      // 忽略计划任务与注册表探测失败
     }
 
     return {
@@ -741,13 +736,14 @@ export async function installTheme(options = {}) {
   const isAliveImpl = options.isAliveImpl || isProcessAlive;
   const fetchImpl = options.fetchImpl;
 
-  // 预先校验资源、CSS 与词典，参数或文件异常时快速失败且不污染系统自启项
+  // 预先校验资源、CSS 与词典并预热磁盘缓存，参数异常快速失败且让后台守护首次启动即命中热缓存
   const { version } = prepareRuntimePayload({
     rootDir,
     avatar: normalizedOptions.avatar,
     shift: normalizedOptions.shift,
     i18n: normalizedOptions.i18n,
     i18nOverride: normalizedOptions.i18nOverride,
+    cacheFile: join(paths.runtimeDir, 'payload-cache.json'),
   });
 
   await stopExistingWatcher(paths.pidFile, logger, isAliveImpl);
@@ -888,8 +884,7 @@ export async function getInstallStatus(options = {}) {
   const execFileImpl = options.execFileImpl || execFileAsync;
   const fetchImpl = options.fetchImpl;
 
-  const autostart = await queryAutostart({ rootDir, platform, env, home, execFileImpl });
-  const watcherPid = readLiveWatcherPid(paths.pidFile);
+  const installState = readInstallState(paths.stateFile);
   const plugin = getPluginStatus({
     platform,
     env,
@@ -898,13 +893,17 @@ export async function getInstallStatus(options = {}) {
     configFile: options.configFile,
     dataDir: options.dataDir,
   });
-  const effectivePort = options.port ?? autostart.state?.options?.port ?? plugin.settings?.port;
-  const cdp = await probeCdpPages({
-    port: effectivePort,
-    portFile,
-    fetchImpl,
-    timeoutMs: options.timeoutMs ?? 1500,
-  });
+  const effectivePort = options.port ?? installState?.options?.port ?? plugin.settings?.port;
+  const [autostart, cdp] = await Promise.all([
+    queryAutostart({ rootDir, platform, env, home, execFileImpl }),
+    probeCdpPages({
+      port: effectivePort,
+      portFile,
+      fetchImpl,
+      timeoutMs: options.timeoutMs ?? 1500,
+    }),
+  ]);
+  const watcherPid = readLiveWatcherPid(paths.pidFile);
   const appPatch = getAppAsarStatus({ appAsar: options.appAsar, platform, env, home });
 
   if (!options.silent) {

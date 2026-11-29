@@ -1,6 +1,10 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,
+  closeSync,
+  openSync,
+  writeSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -19,6 +23,7 @@ import {
   isAntigravityAppUrl,
   listPages,
   readBrowserEndpoint,
+  validatePort,
 } from './cdp-client.js';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -54,8 +59,10 @@ const PAYLOAD_FINGERPRINT_FILES = Object.freeze([
   'package.json',
   'src/theme.css',
   'src/cdp.js',
+  'src/cdp-client.js',
   'src/i18n.js',
   'src/assets.js',
+  'src/runner.js',
   'assets/characters/web/avatar.webp',
   'assets/scenes/web/reading.webp',
   'assets/textures/web/paper.webp',
@@ -87,6 +94,7 @@ export function computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, i
     }
   }
   return JSON.stringify({
+    cacheFormatVersion: 2,
     resolvedRoot,
     avatar: Boolean(avatar),
     shift: Boolean(shift),
@@ -121,21 +129,37 @@ export function readHotPayloadCache({ resolvedRoot, avatar, shift, i18n, i18nOve
     if (!cached || cached.fingerprint !== fingerprint || typeof cached.version !== 'string') {
       return { fingerprint, payload: null };
     }
-    if (typeof cached.scriptFile === 'string' && cached.scriptFile) {
-      const scriptPath = join(dirname(cacheFile), basename(cached.scriptFile));
-      if (existsSync(scriptPath)) {
-        const script = readFileSync(scriptPath, 'utf8');
-        if (script) {
-          return { fingerprint, payload: { css: '', script, version: cached.version, fromCache: true } };
-        }
+    let script = cached.script;
+    const isTwoFile = typeof cached.scriptFile === 'string' && cached.scriptFile;
+    if (isTwoFile) {
+      if (typeof cached.scriptSha256 !== 'string' || !cached.scriptSha256) {
+        return { fingerprint, payload: null };
       }
-    } else if (typeof cached.script === 'string') {
-      return { fingerprint, payload: { css: '', script: cached.script, version: cached.version, fromCache: true } };
+      script = readFileSync(join(dirname(cacheFile), basename(cached.scriptFile)), 'utf8');
+      if (!script) return { fingerprint, payload: null };
+    }
+    if (typeof script === 'string' && (
+      (!isTwoFile && !Object.hasOwn(cached, 'scriptSha256')) ||
+      (typeof cached.scriptSha256 === 'string' &&
+        createHash('sha256').update(script).digest('hex') === cached.scriptSha256.toLowerCase())
+    )) {
+      return { fingerprint, payload: { css: '', script, version: cached.version, fromCache: true } };
     }
   } catch {
     // 缓存损坏时回退重新编译
   }
   return { fingerprint, payload: null };
+}
+
+export async function mapWithConcurrency(items, limit, worker) {
+  let next = 0;
+  async function consume() {
+    while (next < items.length) {
+      const index = next++;
+      await worker(items[index], index);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, consume));
 }
 
 export function warnIfConflicts(evalResult, pageLabel, logger) {
@@ -154,13 +178,18 @@ export function warnIfConflicts(evalResult, pageLabel, logger) {
 export async function injectPageSession(
   session,
   script,
-  { pageLabel = '', logger, deferNewDocument = false } = {},
+  { pageLabel = '', logger, deferNewDocument = false, escapedScript, scheduleRegister } = {},
 ) {
+  const escaped = escapedScript ?? JSON.stringify(script);
+  const evaluate = () => session.evaluateRaw ? session.evaluateRaw(escaped) : session.evaluate(script);
+  const register = () => session.sendRaw
+    ? session.sendRaw('Page.addScriptToEvaluateOnNewDocument', '{"source":' + escaped + '}')
+    : session.send('Page.addScriptToEvaluateOnNewDocument', { source: script });
   if (deferNewDocument) {
-    const evalResult = await session.evaluate(script);
+    const evalResult = await evaluate();
     warnIfConflicts(evalResult, pageLabel, logger);
-    const registerPromise = session
-      .send('Page.addScriptToEvaluateOnNewDocument', { source: script })
+    const runRegister = typeof scheduleRegister === 'function' ? () => scheduleRegister(register) : register;
+    const registerPromise = runRegister()
       .then((registered) => registered?.identifier ?? null)
       .catch(() => null);
     return {
@@ -171,12 +200,7 @@ export async function injectPageSession(
   }
 
   // 单次 CLI 注入结束后立即关闭连接，需等待两项命令均完成后再返回
-  const [evalResult, registered] = await Promise.all([
-    session.evaluate(script),
-    session.send('Page.addScriptToEvaluateOnNewDocument', {
-      source: script,
-    }),
-  ]);
+  const [evalResult, registered] = await Promise.all([evaluate(), register()]);
   warnIfConflicts(evalResult, pageLabel, logger);
   return {
     evalResult,
@@ -433,8 +457,9 @@ export async function startWatch(options = {}) {
 
   const compilePayload = async () => {
     // 命中双文件热缓存时直接读取编译产物，跳过加载 i18n/assets/cdp 构建器，降低冷启动耗时与堆占用
+    let precomputedFingerprint;
     if (payloadCacheFile) {
-      const { payload } = readHotPayloadCache({
+      const { payload, fingerprint } = readHotPayloadCache({
         resolvedRoot,
         avatar,
         shift,
@@ -442,6 +467,7 @@ export async function startWatch(options = {}) {
         i18nOverride,
         cacheFile: payloadCacheFile,
       });
+      precomputedFingerprint = fingerprint;
       if (payload) {
         return payload;
       }
@@ -454,6 +480,7 @@ export async function startWatch(options = {}) {
       i18n,
       i18nOverride,
       cacheFile: payloadCacheFile,
+      precomputedFingerprint,
     });
   };
 
@@ -501,9 +528,10 @@ export async function startWatch(options = {}) {
     }
 
     let updated = 0;
-    for (const [pageId, entry] of Array.from(attached.entries())) {
+    const escapedScript = JSON.stringify(payload.script);
+    await mapWithConcurrency(Array.from(attached.entries()), 4, async ([pageId, entry]) => {
       if (stopped) {
-        break;
+        return;
       }
       try {
         if (entry.registerPromise) {
@@ -514,11 +542,11 @@ export async function startWatch(options = {}) {
             .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.scriptId })
             .catch(() => {});
         }
-        const registered = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
-          source: payload.script,
-        });
+        const registered = await entry.session.sendRaw(
+          'Page.addScriptToEvaluateOnNewDocument', '{"source":' + escapedScript + '}',
+        );
         entry.scriptId = registered?.identifier ?? null;
-        await entry.session.evaluate(payload.script);
+        await entry.session.evaluateRaw(escapedScript);
         entry.payloadVersion = payloadVersion;
         updated += 1;
       } catch (err) {
@@ -526,7 +554,7 @@ export async function startWatch(options = {}) {
         attached.delete(pageId);
         await entry.session.close().catch(() => {});
       }
-    }
+    });
     logger.log(`[冬雪莲] 检测到配置或样式变更，已热重载 ${updated} 个页面。`);
     return updated;
   };
@@ -647,6 +675,7 @@ export async function startWatch(options = {}) {
       lastSyncConnected = true;
       waitErrorLogged = false;
 
+      const discovery = ensureBrowserDiscovery(targetPort, browserWsPath).catch(() => {});
       const unattached = pages.filter((page) => !attached.has(page.id));
       if (!stopped && unattached.length > 0) {
         let payload = initialPayload;
@@ -656,66 +685,85 @@ export async function startWatch(options = {}) {
             payload = await compilePayload();
           } catch (err) {
             logger.warn(`[冬雪莲] 运行时载荷编译失败：${err.message}`);
+            await discovery;
             return needsCatchUp;
           }
         }
         const versionAtInject = payloadVersion;
         const pendingPageIds = new Set();
-        await Promise.all(
-          unattached.map(async (page) => {
-            if (stopped || attached.has(page.id) || pendingPageIds.has(page.id)) {
+        const escapedScript = JSON.stringify(payload.script);
+        let activeRegisters = 0;
+        const registerWaiters = [];
+        const scheduleRegister = (task) => new Promise((resolveReg, rejectReg) => {
+          const run = () => {
+            activeRegisters += 1;
+            Promise.resolve()
+              .then(task)
+              .then(resolveReg, rejectReg)
+              .finally(() => {
+                activeRegisters -= 1;
+                const next = registerWaiters.shift();
+                if (next) next();
+              });
+          };
+          if (activeRegisters < 4) run();
+          else registerWaiters.push(run);
+        });
+        await mapWithConcurrency(unattached, 4, async (page) => {
+          if (stopped || attached.has(page.id) || pendingPageIds.has(page.id)) {
+            return;
+          }
+          pendingPageIds.add(page.id);
+          const session = new CdpSession(page.webSocketDebuggerUrl, { WebSocketImpl, timeoutMs });
+          try {
+            await session.connect();
+            if (stopped) {
+              await session.close().catch(() => {});
               return;
             }
-            pendingPageIds.add(page.id);
-            const session = new CdpSession(page.webSocketDebuggerUrl, { WebSocketImpl, timeoutMs });
-            try {
-              await session.connect();
-              if (stopped) {
-                await session.close().catch(() => {});
-                return;
-              }
-              const { scriptId, registerPromise } = await injectPageSession(session, payload.script, {
-                pageLabel: page.title || page.id,
-                logger,
-                deferNewDocument: true,
-              });
-              if (stopped) {
-                await session.close().catch(() => {});
-                return;
-              }
-              session.on('close', () => {
-                attached.delete(page.id);
-              });
-              const entry = {
-                session,
-                scriptId,
-                registerPromise: null,
-                title: page.title || '',
-                payloadVersion: versionAtInject,
-              };
-              if (registerPromise) {
-                entry.registerPromise = registerPromise.then((id) => {
-                  entry.scriptId = id;
-                  entry.registerPromise = null;
-                  return id;
-                });
-              }
-              attached.set(page.id, entry);
-              if (versionAtInject !== payloadVersion) {
-                needsCatchUp = true;
-              }
-              logger.log(`[冬雪莲] 已挂载并注入页面：${page.title || page.id}`);
-            } catch (err) {
+            const { scriptId, registerPromise } = await injectPageSession(session, payload.script, {
+              pageLabel: page.title || page.id,
+              logger,
+              deferNewDocument: true,
+              escapedScript,
+              scheduleRegister,
+            });
+            if (stopped) {
               await session.close().catch(() => {});
-              logger.warn(`[冬雪莲] 注入页面失败（${page.id}）：${err.message}`);
-            } finally {
-              pendingPageIds.delete(page.id);
+              return;
             }
-          }),
-        );
+            session.on('close', () => {
+              attached.delete(page.id);
+            });
+            const entry = {
+              session,
+              scriptId,
+              registerPromise: null,
+              title: page.title || '',
+              payloadVersion: versionAtInject,
+            };
+            if (registerPromise) {
+              entry.registerPromise = registerPromise.then((id) => {
+                entry.scriptId = id;
+                entry.registerPromise = null;
+                return id;
+              });
+            }
+            attached.set(page.id, entry);
+            if (versionAtInject !== payloadVersion) {
+              needsCatchUp = true;
+            }
+            logger.log(`[冬雪莲] 已挂载并注入页面：${page.title || page.id}`);
+          } catch (err) {
+            await session.close().catch(() => {});
+            logger.warn(`[冬雪莲] 注入页面失败（${page.id}）：${err.message}`);
+          } finally {
+            pendingPageIds.delete(page.id);
+          }
+        });
       }
+      await discovery;
       if (!stopped) {
-        await ensureBrowserDiscovery(targetPort, browserWsPath).catch(() => {});
         onSync?.({ connected: true, attachedCount: attached.size, port: targetPort });
       }
     } catch (err) {
@@ -774,6 +822,7 @@ export async function startWatch(options = {}) {
     let reattachTimer = null;
     let disposed = false;
     let waitingForDir = false;
+    let attachFailures = 0;
 
     const findAnchor = () => {
       let current = resolvedDir;
@@ -823,6 +872,16 @@ export async function startWatch(options = {}) {
       }, delayMs);
     };
 
+    const retryAfterError = (err) => {
+      if (err?.code === 'ENOENT') {
+        scheduleAttach(150);
+      } else {
+        const delayMs = Math.min(30000, 150 * 2 ** Math.min(attachFailures, 8));
+        scheduleAttach(delayMs);
+        attachFailures += 1;
+      }
+    };
+
     const attach = () => {
       if (stopped || disposed) return;
       const anchor = findAnchor();
@@ -832,8 +891,12 @@ export async function startWatch(options = {}) {
       }
       closeActive();
       try {
+        const previousFailures = attachFailures;
+        const attachedAt = Date.now();
+        let receivedEvent = false;
         const watcher = watch(anchor.watchDir, (_eventType, filename) => {
           if (stopped || disposed || activeWatcher !== watcher) return;
+          receivedEvent = true;
           if (!existsSync(anchor.watchDir)) {
             waitingForDir = true;
             closeActive();
@@ -860,10 +923,12 @@ export async function startWatch(options = {}) {
         });
         watcher.on?.('error', (err) => {
           if (stopped || disposed || activeWatcher !== watcher) return;
+          // 某些平台先返回 watcher，随后才异步报告挂载失败。
+          if (!receivedEvent && Date.now() - attachedAt < 5000) attachFailures = previousFailures;
           logger.warn(`[冬雪莲] 文件监听异常（${anchor.watchDir}）：${err.message}`);
           waitingForDir = true;
           closeActive();
-          scheduleAttach(80);
+          retryAfterError(err);
         });
         watcher.on?.('close', () => {
           if (stopped || disposed || activeWatcher !== watcher) return;
@@ -872,6 +937,7 @@ export async function startWatch(options = {}) {
           waitingForDir = true;
           scheduleAttach(80);
         });
+        attachFailures = 0;
         activeWatcher = watcher;
         activeWatchDir = anchor.watchDir;
         if (anchor.isTarget) {
@@ -886,7 +952,7 @@ export async function startWatch(options = {}) {
       } catch (err) {
         logger.warn(`[冬雪莲] 启动文件监听失败（${anchor.watchDir}）：${err.message}`);
         waitingForDir = true;
-        scheduleAttach(150);
+        retryAfterError(err);
       }
     };
 
@@ -1004,4 +1070,346 @@ export async function startWatch(options = {}) {
     getAttachedCount: () => attached.size,
     pidFile,
   };
+}
+
+/**
+ * 解析命令行参数。
+ * @param {string[]} [argv]
+ * @returns {{ port: number|undefined, avatar: boolean, shift: boolean, i18n: boolean, i18nOverride: string|undefined, daemon: boolean, ifNotRunning: boolean, help: boolean }}
+ */
+export function parseCliArgs(argv = process.argv.slice(2)) {
+  const options = {
+    port: undefined,
+    avatar: true,
+    shift: true,
+    i18n: true,
+    i18nOverride: undefined,
+    daemon: false,
+    ifNotRunning: false,
+    help: false,
+  };
+
+  const validateNonEmptyPath = (value, message) => {
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    if (!trimmed) {
+      throw new Error(message);
+    }
+    return trimmed;
+  };
+
+  const readNextOptionValue = (index, missingMessage) => {
+    const next = argv[index + 1];
+    // 仅把 `--xxx` / `-h` 视为下一个选项，允许以单个 `-` 开头的路径值
+    if (next === undefined || next.startsWith('--') || next === '-h') {
+      throw new Error(missingMessage);
+    }
+    return next;
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      options.help = true;
+      continue;
+    }
+    if (arg === '--daemon') {
+      options.daemon = true;
+      continue;
+    }
+    if (arg === '--if-not-running') {
+      options.ifNotRunning = true;
+      continue;
+    }
+    if (arg === '--no-avatar') {
+      options.avatar = false;
+      continue;
+    }
+    if (arg === '--no-shift') {
+      options.shift = false;
+      continue;
+    }
+    if (arg === '--no-i18n') {
+      options.i18n = false;
+      continue;
+    }
+    if (arg === '--i18n-override') {
+      options.i18nOverride = validateNonEmptyPath(
+        readNextOptionValue(i, '--i18n-override 需要传入覆盖词典文件路径'),
+        '--i18n-override 需要传入有效的覆盖词典文件路径',
+      );
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--i18n-override=')) {
+      options.i18nOverride = validateNonEmptyPath(
+        arg.slice('--i18n-override='.length),
+        '--i18n-override 需要传入有效的覆盖词典文件路径',
+      );
+      continue;
+    }
+    if (arg === '--app-asar') {
+      options.appAsar = validateNonEmptyPath(
+        readNextOptionValue(i, '--app-asar 需要传入有效的 app.asar 文件路径'),
+        '--app-asar 需要传入有效的 app.asar 文件路径',
+      );
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--app-asar=')) {
+      options.appAsar = validateNonEmptyPath(
+        arg.slice('--app-asar='.length),
+        '--app-asar 需要传入有效的 app.asar 文件路径',
+      );
+      continue;
+    }
+    if (arg === '--port') {
+      options.port = validatePort(
+        readNextOptionValue(i, '--port 需要传入 1~65535 的整数端口号'),
+      );
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--port=')) {
+      options.port = validatePort(arg.slice('--port='.length));
+      continue;
+    }
+    throw new Error(`未知参数：${arg}。可使用 --help 查看帮助。`);
+  }
+
+  return options;
+}
+
+/**
+ * 生成 CLI 帮助文本。
+ * @param {string} [commandName]
+ * @returns {string}
+ */
+export function formatUsage(commandName = 'inject') {
+  const npmScriptName =
+    commandName === 'install'
+      ? 'install-theme'
+      : commandName === 'uninstall'
+        ? 'uninstall-theme'
+        : commandName;
+  return [
+    `冬雪莲 Antigravity 桌面端主题工具 (${commandName})`,
+    '',
+    '用法：',
+    `  npm run ${npmScriptName} -- [选项]`,
+    `  node bin/${commandName}.js [选项]`,
+    '',
+    '选项：',
+    '  --port <端口>             手动指定 Antigravity CDP 端口（默认读取 DevToolsActivePort）',
+    '  --no-avatar               不注入侧边栏 24px 冬雪莲头像徽标',
+    '  --no-shift                关闭对话流居中阅读偏移微调',
+    '  --no-i18n                 关闭界面简体中文汉化（若已汉化则自动还原英文）',
+    '  --i18n-override <路径>    指定额外的用户覆盖词典 JSON 文件',
+    '  --app-asar <路径>         手动指定 Antigravity resources/app.asar 路径（用于 patch-app/unpatch-app）',
+    '  --daemon                  以无交互后台日志模式运行监听（主要用于自启守护）',
+    '  --if-not-running          仅在当前无运行中监听进程时启动（避免重复守护）',
+    '  -h, --help                显示此帮助信息',
+  ].join('\n');
+}
+
+async function acquirePidLock(pidFile, { timeoutMs = 5000 } = {}) {
+  const lockFile = `${pidFile}.lock`;
+  mkdirSync(dirname(pidFile), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+
+  const createLock = () => {
+    const fd = openSync(lockFile, 'wx');
+    try {
+      writeSync(fd, `${process.pid}\n`, null, 'utf8');
+    } finally {
+      closeSync(fd);
+    }
+    let released = false;
+    const cleanup = () => {
+      if (released) return;
+      released = true;
+      process.off('exit', cleanup);
+      unlinkPidFileIfOwned(lockFile, process.pid);
+    };
+    process.once('exit', cleanup);
+    return cleanup;
+  };
+
+  while (true) {
+    try {
+      return createLock();
+    } catch (err) {
+      if (err?.code !== 'EEXIST') {
+        throw err;
+      }
+    }
+
+    let stale = false;
+    try {
+      const raw = readFileSync(lockFile, 'utf8').trim();
+      const lockPid = Number.parseInt(raw, 10);
+      const ageMs = Date.now() - statSync(lockFile).mtimeMs;
+      if (Number.isInteger(lockPid) && lockPid > 0) {
+        if (lockPid !== process.pid) {
+          const status = getNodeProcessStatus(lockPid);
+          if (status === 'dead' || status === 'other' || (status === 'unknown' && ageMs > 10000)) {
+            stale = true;
+          }
+        }
+      } else if (ageMs > 1500) {
+        stale = true;
+      }
+    } catch (readErr) {
+      if (readErr?.code === 'ENOENT') {
+        continue;
+      }
+      stale = true;
+    }
+
+    if (stale) {
+      unlinkQuietly(lockFile);
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      return null;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+/**
+ * 以阻塞守护模式运行监听循环，收到 `SIGINT`/`SIGTERM` 后优雅清理退出。
+ * @param {object} [options]
+ * @returns {Promise<void>}
+ */
+export async function watchLoop(options = {}) {
+  const resolvedRoot = resolveRootPath(options.rootDir);
+  const pidFile = options.pidFile ?? join(resolvedRoot, '.watch.pid');
+  const logFile = options.logFile ?? join(resolvedRoot, 'watch.log');
+  const isDaemon = Boolean(options.daemon);
+  const logger = options.logger ?? (isDaemon ? createDaemonLogger(logFile) : console);
+
+  let releasePidLock = null;
+  let controller;
+  try {
+    if (options.ifNotRunning) {
+      releasePidLock = await acquirePidLock(pidFile);
+      const livePid = readLiveWatcherPid(pidFile);
+      if (livePid && livePid !== process.pid) {
+        logger.log(`[冬雪莲] 监听进程已在运行 (PID ${livePid})，跳过重复启动。`);
+        return;
+      }
+      if (!releasePidLock) {
+        logger.warn(`[冬雪莲] 获取守护进程锁超时（${pidFile}.lock），跳过重复启动。`);
+        return;
+      }
+    }
+
+    controller = await startWatch({
+      ...options,
+      payloadCacheFile: options.payloadCacheFile === undefined
+        ? join(resolvedRoot, '.runtime', 'payload-cache.json')
+        : options.payloadCacheFile,
+      rootDir: resolvedRoot,
+      pidFile,
+      logger,
+      onPidWritten: () => {
+        releasePidLock?.();
+        releasePidLock = null;
+      },
+    });
+  } finally {
+    releasePidLock?.();
+    releasePidLock = null;
+  }
+  logger.log(
+    isDaemon
+      ? '[冬雪莲] 后台守护监听已启动（自动追踪窗口、客户端重启重连及热重载）。'
+      : '[冬雪莲] 监听模式已启动（自动追踪新窗口并热重载样式与汉化配置），按 Ctrl+C 退出。',
+  );
+
+  // 守护模式下无控制台可见，未处理的 Promise 拒绝只记录日志不退出；未捕获异常记录后退出，交由看门狗复活
+  const onUnhandledRejection = (reason) => {
+    try {
+      logger.error(`[冬雪莲] 未处理的异步异常（已忽略）：${reason?.stack || reason}`);
+    } catch {
+      // 忽略日志写入异常
+    }
+  };
+  const onUncaughtException = (err) => {
+    try {
+      logger.error(`[冬雪莲] 未捕获异常，守护进程退出：${err?.stack || err}`);
+    } catch {
+      // 忽略日志写入异常
+    }
+    // 故意保留 .watch.pid 以便外层阻塞守候进程识别非正常退出并自动拉起
+    process.exit(1);
+  };
+  if (isDaemon) {
+    process.on('unhandledRejection', onUnhandledRejection);
+    process.on('uncaughtException', onUncaughtException);
+  }
+
+  await new Promise((resolveLoop) => {
+    let finishing = false;
+    const shutdown = () => {
+      if (finishing) return;
+      finishing = true;
+      process.off('SIGINT', shutdown);
+      process.off('SIGTERM', shutdown);
+      process.off('unhandledRejection', onUnhandledRejection);
+      process.off('uncaughtException', onUncaughtException);
+      void controller.stop().finally(() => {
+        logger.log('[冬雪莲] 监听模式已退出。');
+        resolveLoop();
+      });
+    };
+
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+  });
+}
+
+/**
+ * CLI 统一入口执行器：负责 Node 版本检查、参数解析、帮助输出与错误兜底。
+ * @param {'inject'|'watch'|'remove'|'install'|'uninstall'|'status'} commandName
+ * @param {(options: { port?: number, avatar: boolean, shift: boolean, i18n: boolean, i18nOverride?: string, daemon: boolean, ifNotRunning: boolean, help: boolean }) => Promise<any>} action
+ * @param {string[]} [argv]
+ */
+export async function runCli(commandName, action, argv = process.argv.slice(2)) {
+  const isDaemonArg = argv.includes('--daemon');
+  const reportFatal = (msg) => {
+    if (isDaemonArg) {
+      createDaemonLogger(join(DEFAULT_ROOT, 'watch.log')).error(msg);
+    } else {
+      console.error(msg);
+    }
+  };
+
+  const major = Number.parseInt(process.versions.node.split('.')[0], 10);
+  if (Number.isNaN(major) || major < 22) {
+    reportFatal(`[冬雪莲] 需要 Node.js >= 22.0.0（当前版本：v${process.versions.node}）。`);
+    process.exitCode = 1;
+    return;
+  }
+
+  let parsed;
+  try {
+    parsed = parseCliArgs(argv);
+  } catch (err) {
+    reportFatal(`[冬雪莲] 参数错误：${err.message}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  if (parsed.help) {
+    console.log(formatUsage(commandName));
+    return;
+  }
+
+  try {
+    await action(parsed);
+  } catch (err) {
+    reportFatal(`[冬雪莲] 执行失败：${err.message}`);
+    process.exitCode = 1;
+  }
 }

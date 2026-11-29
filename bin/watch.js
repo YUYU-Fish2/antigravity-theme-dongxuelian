@@ -1,3 +1,3 @@
-import { runCli, watchLoop } from '../src/runner.js';
+import { runCli, watchLoop } from '../src/watch.js';
 
 await runCli('watch', (options) => watchLoop(options));
