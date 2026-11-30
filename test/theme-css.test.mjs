@@ -205,3 +205,17 @@ test('包含图片/视频预览灯箱（media-modal）顶栏避让与暖纸胶�
     '缺少灯箱底部缩放条与左右翻页按钮暖纸底座规则',
   );
 });
+
+test('支持首屏极速骨架提取与一次性柔滑入场/预解码淡入规则', async () => {
+  const { buildFastCss } = await import('../src/assets.js');
+  const fastCss = buildFastCss({ rootDir: ROOT });
+  assert.ok(fastCss.length > 500 && fastCss.length < 25_000, `首屏骨架 CSS 应轻巧（实际 ${fastCss.length} B）`);
+  assert.ok(!fastCss.includes('data:image/webp;base64,'), '首屏骨架 CSS 不应内联 Base64 大图');
+  assert.ok(fastCss.includes('#F7F3EB') && fastCss.includes('html[data-dxl-entering="true"]'));
+  assert.ok(
+    css.includes('html[data-dxl-art-ready="false"] body.theme-light [data-dxl-stage="conversation"]::before') &&
+      css.includes('html[data-dxl-art-fade="true"] body.theme-light [data-dxl-stage="conversation"]::before') &&
+      css.includes('@media (prefers-reduced-motion: reduce)'),
+    '完整 CSS 应包含立绘预解码淡入与减少动态偏好规则',
+  );
+});

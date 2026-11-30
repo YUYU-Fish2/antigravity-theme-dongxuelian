@@ -15,6 +15,7 @@
    Antigravity 将内置色板作为内联 style 写在 <html> 上；使用 !important 声明在
    html:has(> body.theme-light) 上，才能同时覆盖 Tailwind 变量与编辑器桥接变量。
    ========================================================================== */
+/* @dxl-fast-start */
 html:has(> body.theme-light),
 body.theme-light {
   color-scheme: light !important;
@@ -34,7 +35,6 @@ body.theme-light {
   --dxl-border-control: #7D879B;
   --dxl-code-well: #F3F0E8;
   --dxl-border-warm: rgba(44, 66, 104, 0.13);
-  --dxl-paper-image: url("__DXL_PAPER_URI__");
 
   /* ---- Tailwind / shadcn 语义令牌 ---- */
   --background: #F7F3EB !important;
@@ -181,7 +181,7 @@ body.theme-light:not([data-has-browser-hole="true"]):not([data-has-drawer-browse
   background-color: #F7F3EB !important;
   background-image:
     linear-gradient(rgb(250 245 235 / 0.35), rgb(250 245 235 / 0.35)),
-    var(--dxl-paper-image) !important;
+    var(--dxl-paper-image, none) !important;
   background-repeat: repeat !important;
   background-size: auto, 640px 640px !important;
 }
@@ -208,7 +208,7 @@ body.theme-light:is([data-has-browser-hole="true"], [data-has-drawer-browser-hol
   background-color: #F7F3EB !important;
   background-image:
     linear-gradient(rgb(250 245 235 / 0.35), rgb(250 245 235 / 0.35)),
-    var(--dxl-paper-image) !important;
+    var(--dxl-paper-image, none) !important;
   background-repeat: repeat !important;
   background-size: auto, 640px 640px !important;
   background-attachment: fixed !important;
@@ -238,6 +238,24 @@ body.theme-light:not([data-has-browser-hole="true"]):not([data-has-drawer-browse
 body.theme-light:not([data-has-browser-hole="true"]):not([data-has-drawer-browser-hole="true"]) [data-testid="title-menu-bar"] {
   background-color: transparent !important;
   background-image: none !important;
+}
+
+/* 首次挂载一次性柔滑过渡（约 180ms 后自动移除，避免影响日常交互与拖动性能） */
+html[data-dxl-entering="true"] body.theme-light {
+  transition: background-color 180ms ease-out, color 180ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-dxl-entering="true"] body.theme-light {
+    transition: none !important;
+  }
+}
+/* @dxl-fast-end */
+
+html:has(> body.theme-light),
+body.theme-light {
+  --dxl-paper-image: url("__DXL_PAPER_URI__");
+  --dxl-reading-image: url("__DXL_READING_URI__");
 }
 
 /* 侧栏叠加极轻暖灰微晕 + 细铅笔分割线：透出 640px 连续纸纹的同时温和区分导航与主阅读区 */
@@ -302,7 +320,7 @@ body.theme-light [data-dxl-stage="conversation"]::before {
   border-radius: 0 !important;
   pointer-events: none;
   background-color: transparent;
-  background-image: url("__DXL_READING_URI__");
+  background-image: var(--dxl-reading-image);
   background-repeat: no-repeat;
   background-position: center;
   background-size: 100% 100%;
@@ -1090,4 +1108,30 @@ body.theme-light [data-testid="media-modal"] :is(
   background-color: var(--dxl-hover) !important;
   border-color: rgba(83, 107, 158, 0.28) !important;
   color: var(--dxl-ink-primary) !important;
+}
+
+/* ==========================================================================
+   13. 启动首帧立绘与头像预解码柔滑淡入（一次性过渡，尊重减少动态偏好）
+   ========================================================================== */
+html[data-dxl-art-ready="false"] body.theme-light [data-dxl-stage="conversation"]::before {
+  opacity: 0 !important;
+}
+
+html[data-dxl-art-fade="true"] body.theme-light [data-dxl-stage="conversation"]::before {
+  transition: opacity 220ms ease-out;
+}
+
+body.theme-light [data-dxl-avatar="true"][data-dxl-avatar-ready="false"] img {
+  opacity: 0;
+}
+
+body.theme-light [data-dxl-avatar="true"][data-dxl-avatar-fade="true"] img {
+  transition: opacity 180ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-dxl-art-fade="true"] body.theme-light [data-dxl-stage="conversation"]::before,
+  body.theme-light [data-dxl-avatar="true"][data-dxl-avatar-fade="true"] img {
+    transition: none !important;
+  }
 }

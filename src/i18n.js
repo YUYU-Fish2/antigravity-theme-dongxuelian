@@ -1550,27 +1550,23 @@ export function createI18nController(dict, version, restoreDomFn) {
   const REJECT = typeof NodeFilter !== 'undefined' ? NodeFilter.FILTER_REJECT : 2;
   const SKIP = typeof NodeFilter !== 'undefined' ? NodeFilter.FILTER_SKIP : 3;
 
+  const visitElement = (node, root) => {
+    const excluded = root ? isExcludedElement(node) :
+      immutableTextExclCache.get(node) === true || (node.matches && node.matches(TEXT_EXCLUDE_SELECTOR));
+    if (excluded) {
+      if (node.isConnected) immutableTextExclCache.set(node, true);
+      if (isFormAttrTarget(node) && canTranslateElementAttrs(node) && hasAnyTranslatableAttr(node)) {
+        translateElementAttrs(node);
+      }
+      return REJECT;
+    }
+    if (hasAnyTranslatableAttr(node)) translateElementAttrs(node);
+    return SKIP;
+  };
+
   const walkerFilter = {
     acceptNode(node) {
-      if (node.nodeType === 1) {
-        if (
-          immutableTextExclCache.get(node) === true ||
-          (node.matches && node.matches(TEXT_EXCLUDE_SELECTOR))
-        ) {
-          if (node.isConnected) {
-            immutableTextExclCache.set(node, true);
-          }
-          if (isFormAttrTarget(node) && canTranslateElementAttrs(node) && hasAnyTranslatableAttr(node)) {
-            translateElementAttrs(node);
-          }
-          return REJECT;
-        }
-        if (hasAnyTranslatableAttr(node)) {
-          translateElementAttrs(node);
-        }
-        return SKIP;
-      }
-      return ACCEPT;
+      return node.nodeType === 1 ? visitElement(node, false) : ACCEPT;
     },
   };
 
@@ -1583,15 +1579,7 @@ export function createI18nController(dict, version, restoreDomFn) {
       return;
     }
     if (root.nodeType !== 1) return;
-    if (isExcludedElement(root)) {
-      if (isFormAttrTarget(root) && canTranslateElementAttrs(root) && hasAnyTranslatableAttr(root)) {
-        translateElementAttrs(root);
-      }
-      return;
-    }
-    if (hasAnyTranslatableAttr(root)) {
-      translateElementAttrs(root);
-    }
+    if (visitElement(root, true) === REJECT) return;
     const walker = document.createTreeWalker(root, SHOW_EL | SHOW_TXT, walkerFilter);
     while (walker.nextNode()) {
       translateTextNode(walker.currentNode);
@@ -1612,6 +1600,89 @@ export function createI18nController(dict, version, restoreDomFn) {
   let rafId = 0;
   let fallbackTimer = 0;
   let pending = false;
+  let initScanGen = 0;
+  let initScanRafId = null;
+  let initScanTimer = null;
+  const initStack = [];
+
+  const clearInitCallbacks = () => {
+    if (initScanRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(initScanRafId);
+    }
+    if (initScanTimer !== null) clearTimeout(initScanTimer);
+    initScanRafId = initScanTimer = null;
+  };
+
+  const cancelInitialScan = () => {
+    ++initScanGen;
+    clearInitCallbacks();
+    initStack.length = 0;
+  };
+
+  const startInitialScan = (body) => {
+    const gen = initScanGen;
+    const firstStart = performance.now();
+    const roots = Array.from(body.querySelectorAll(
+      '[data-testid="title-menu-bar"], [role="navigation"], [data-main-content-header], [id="antigravity.agentSidePanelInputBox"], .surface-composer-card',
+    ));
+    const visitedRoots = new WeakSet(roots);
+    roots.push(body);
+    initStack.push({ nodes: roots, index: 0 });
+    let slice = 0;
+    const runSlice = (start) => {
+      if (gen !== initScanGen) return;
+      if (document.body !== body) {
+        cancelInitialScan();
+        return;
+      }
+      ++slice;
+      let processed = 0;
+      while (initStack.length) {
+        const frame = initStack[initStack.length - 1];
+        const parent = frame.parent;
+        if (parent && frame.slice !== slice) {
+          if (!parent.isConnected || isExcludedElement(parent)) {
+            initStack.pop();
+            continue;
+          }
+          // 跨帧删除或重排可能改变已处理前缀的位置，从头补扫该父节点。
+          if (parent.childNodes[frame.index - 1] !== frame.last) frame.index = 0;
+          frame.slice = slice;
+        }
+        const node = (parent ? parent.childNodes : frame.nodes)[frame.index];
+        if (!node) {
+          initStack.pop();
+          continue;
+        }
+        if (processed >= 64 && performance.now() - start >= 6) {
+          let waiting = true;
+          const resume = () => {
+            if (!waiting || gen !== initScanGen) return;
+            waiting = false;
+            clearInitCallbacks();
+            runSlice(performance.now());
+          };
+          const id = requestAnimationFrame(resume);
+          if (waiting) {
+            initScanRafId = id;
+            initScanTimer = setTimeout(resume, 80);
+          }
+          return;
+        }
+        ++processed;
+        ++frame.index;
+        frame.last = node;
+        if (parent && visitedRoots.has(node)) continue;
+        if (!parent && node !== body && (!node.isConnected || isExcludedElement(node.parentElement))) continue;
+        if (node.nodeType === 3) {
+          translateTextNode(node);
+        } else if (node.nodeType === 1 && visitElement(node, !parent) !== REJECT && node.childNodes.length) {
+          initStack.push({ parent: node, index: 0, slice });
+        }
+      }
+    };
+    runSlice(firstStart);
+  };
 
   const flush = () => {
     pending = false;
@@ -1666,7 +1737,7 @@ export function createI18nController(dict, version, restoreDomFn) {
   const ensureStarted = () => {
     if (!document.body) return;
     if (observedBody !== document.body) {
-      scanAndTranslate(document.body);
+      cancelInitialScan();
       if (observer) {
         observer.disconnect();
         observer = null;
@@ -1715,12 +1786,19 @@ export function createI18nController(dict, version, restoreDomFn) {
           }
         });
         observer.observe(document.body, OBS_OPTS);
-        observedBody = document.body;
+      }
+      observedBody = document.body;
+      if (typeof requestAnimationFrame === 'function' && typeof performance !== 'undefined' &&
+          typeof performance?.now === 'function') {
+        startInitialScan(observedBody);
+      } else {
+        scanAndTranslate(observedBody);
       }
     }
   };
 
   const stop = ({ restore = true } = {}) => {
+    cancelInitialScan();
     if (pending && rafId) {
       const cancel = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
       cancel(rafId);

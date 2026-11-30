@@ -70,6 +70,34 @@ export function loadThemeAssets(rootDir = DEFAULT_ROOT, { includeAvatar = true }
   return result;
 }
 
+const FAST_CSS_START_MARKER = '/* @dxl-fast-start */';
+const FAST_CSS_END_MARKER = '/* @dxl-fast-end */';
+
+/**
+ * 从 `src/theme.css` 提取不含图片资源占位符的首屏极速骨架 CSS（供两阶段首屏快速上色）。
+ * @param {object} [options]
+ * @param {string|URL} [options.rootDir]
+ * @param {string|URL} [options.cssPath]
+ * @returns {string}
+ */
+export function buildFastCss({ rootDir = DEFAULT_ROOT, cssPath } = {}) {
+  const resolvedCssPath =
+    cssPath ??
+    (rootDir instanceof URL ? new URL('src/theme.css', rootDir) : join(rootDir, 'src/theme.css'));
+  const rawCss = readFileSync(resolvedCssPath, 'utf8');
+  const startIdx = rawCss.indexOf(FAST_CSS_START_MARKER);
+  const endIdx = rawCss.indexOf(FAST_CSS_END_MARKER);
+  if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) {
+    return '';
+  }
+  const fastCss = rawCss.slice(startIdx + FAST_CSS_START_MARKER.length, endIdx).trim();
+  const leftover = fastCss.match(/__DXL_[A-Z0-9_]+__/g);
+  if (leftover) {
+    throw new Error(`首屏骨架 CSS 区域不应包含资源占位符: ${[...new Set(leftover)].join(', ')}`);
+  }
+  return fastCss;
+}
+
 /**
  * 读取样式模板并内联纸纹与抱书场景资源，生成完整注入 CSS。
  */

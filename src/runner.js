@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildThemeCss, loadThemeAssets } from './assets.js';
+import { buildFastCss, buildThemeCss, loadThemeAssets } from './assets.js';
 import {
   CdpSession,
   REMOVE_EXPRESSION,
+  buildFastPaintScript,
   buildInjectScript,
   getPortFilePath,
   listPages,
@@ -16,6 +17,7 @@ import {
   cleanupExitedPidFile,
   createDaemonLogger,
   getNodeProcessStatus,
+  getPayloadCacheFastPath,
   getPayloadCacheScriptPath,
   injectPageSession,
   mapWithConcurrency,
@@ -36,6 +38,7 @@ export {
   cleanupExitedPidFile,
   createDaemonLogger,
   getNodeProcessStatus,
+  getPayloadCacheFastPath,
   getPayloadCacheScriptPath,
   isNodeProcessPid,
   isProcessAlive,
@@ -89,6 +92,7 @@ export function prepareRuntimePayload({
 
   const assets = loadThemeAssets(resolvedRoot, { includeAvatar: Boolean(avatar) });
   const css = buildThemeCss({ rootDir: resolvedRoot, assets });
+  const fastCss = buildFastCss({ rootDir: resolvedRoot });
   const version = readPackageVersion(resolvedRoot);
   const i18nDict = i18n ? loadI18nDictionary({ rootDir: resolvedRoot, overridePath: i18nOverride }).dict : null;
   const script = buildInjectScript(css, {
@@ -99,6 +103,7 @@ export function prepareRuntimePayload({
     i18nDict,
     version,
   });
+  const fastScript = fastCss ? buildFastPaintScript(fastCss, { shift, version }) : '';
 
   if (cacheFile) {
     try {
@@ -108,11 +113,29 @@ export function prepareRuntimePayload({
       writeFileSync(scriptTmp, script, 'utf8');
       renameSync(scriptTmp, scriptCacheFile);
 
+      let fastMeta = {};
+      if (fastScript) {
+        const fastCacheFile = getPayloadCacheFastPath(cacheFile);
+        const fastTmp = `${fastCacheFile}.${process.pid}.tmp`;
+        writeFileSync(fastTmp, fastScript, 'utf8');
+        renameSync(fastTmp, fastCacheFile);
+        fastMeta = {
+          fastScriptSha256: createHash('sha256').update(fastScript).digest('hex'),
+          fastScriptFile: basename(fastCacheFile),
+        };
+      }
+
       const scriptSha256 = createHash('sha256').update(script).digest('hex');
       const metaTmp = `${cacheFile}.${process.pid}.tmp`;
       writeFileSync(
         metaTmp,
-        JSON.stringify({ fingerprint, version, scriptSha256, scriptFile: basename(scriptCacheFile) }),
+        JSON.stringify({
+          fingerprint,
+          version,
+          scriptSha256,
+          scriptFile: basename(scriptCacheFile),
+          ...fastMeta,
+        }),
         'utf8',
       );
       renameSync(metaTmp, cacheFile);
@@ -121,7 +144,7 @@ export function prepareRuntimePayload({
     }
   }
 
-  return { css, script, version, fromCache: false };
+  return { css, fastCss, script, fastScript, version, fromCache: false };
 }
 
 /**

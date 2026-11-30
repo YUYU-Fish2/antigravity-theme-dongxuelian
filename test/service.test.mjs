@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -43,6 +44,27 @@ import {
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+test('watch CLI 在加载 watch.js 前启用 .runtime 下的 V8 编译缓存', () => {
+  const source = readFileSync(join(REPO_ROOT, 'bin', 'watch.js'), 'utf8');
+  assert.doesNotMatch(source, /from ['"]\.\./);
+  const enable = source.indexOf("nodeModule.enableCompileCache?.(join(rootDir, '.runtime', 'compile-cache'))");
+  assert.ok(enable >= 0 && source.indexOf("import('../src/watch.js')") > enable);
+});
+
+test('uninstallTheme 清理包含 V8 编译缓存的整个 .runtime', async (t) => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'dxl-service-cache-'));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  const runtime = join(rootDir, '.runtime');
+  const compileCache = join(runtime, 'compile-cache');
+  mkdirSync(compileCache, { recursive: true });
+  writeFileSync(join(compileCache, 'bytecode'), 'cached');
+  await uninstallTheme({
+    rootDir, home: rootDir, env: {}, platform: 'linux', portFile: join(rootDir, 'missing-port'),
+    logger: { log() {}, warn() {} },
+  });
+  assert.equal(existsSync(runtime), false);
+});
 
 function encodeWsTextFrame(text) {
   const payload = Buffer.from(text, 'utf8');

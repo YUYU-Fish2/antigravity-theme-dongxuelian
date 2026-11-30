@@ -122,6 +122,7 @@ export function getPluginPaths({
     pidFile: join(resolvedDataDir, '.watch.pid'),
     sidecarPidFile: join(resolvedDataDir, '.sidecar.pid'),
     payloadCacheFile: join(resolvedDataDir, 'payload-cache.json'),
+    compileCacheDir: join(resolvedDataDir, `${PLUGIN_ID}-compile-cache`),
     logFile: join(resolvedDataDir, 'sidecar.log'),
   };
 }
@@ -331,11 +332,10 @@ export function buildSidecarEntrySource() {
   return `import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import * as nodeModule from 'node:module';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getPortFilePath } from '../../src/cdp-client.js';
-import { createDaemonLogger, startWatch, unlinkPidFileIfOwned } from '../../src/watch.js';
 
 const PLUGIN_ID = '${PLUGIN_ID}';
 const SIDECAR_DIR = dirname(fileURLToPath(import.meta.url));
@@ -357,6 +357,14 @@ const envDataDir = typeof process.env.ABV_DATA_DIR === 'string' ? process.env.AB
 const AGY_SWITCH_CONFIG_FILE = envDataDir
   ? join(envDataDir, 'gui_config.json')
   : join(HOME, '.antigravity_tools', 'gui_config.json');
+
+const COMPILE_CACHE_DIR = join(DATA_DIR, '${PLUGIN_ID}-compile-cache');
+try { nodeModule.enableCompileCache?.(COMPILE_CACHE_DIR); } catch {}
+
+const [{ getPortFilePath }, { createDaemonLogger, startWatch, unlinkPidFileIfOwned }] = await Promise.all([
+  import('../../src/cdp-client.js'),
+  import('../../src/watch.js'),
+]);
 
 let launchModPromise = null;
 const loadLaunch = () => (launchModPromise ??= import('../../src/launch.js'));
@@ -1116,6 +1124,15 @@ export async function uninstallPlugin(options = {}) {
   unlinkQuietly(paths.sidecarPidFile);
   unlinkQuietly(paths.payloadCacheFile);
   unlinkQuietly(getPayloadCacheScriptPath(paths.payloadCacheFile));
+  unlinkQuietly(paths.payloadCacheFile.endsWith('.json')
+    ? paths.payloadCacheFile.slice(0, -5) + '.fast.js'
+    : paths.payloadCacheFile + '.fast.js');
+  try {
+    const stat = lstatSync(paths.compileCacheDir);
+    if (!stat.isSymbolicLink() && stat.isDirectory()) {
+      rmSync(paths.compileCacheDir, { recursive: true, force: true });
+    }
+  } catch {}
   unlinkQuietly(`${paths.pidFile}.lock`);
   if (existsSync(paths.launchStateFile) && Object.keys(readJsonObject(paths.launchStateFile)).length === 0) {
     unlinkQuietly(paths.launchStateFile);

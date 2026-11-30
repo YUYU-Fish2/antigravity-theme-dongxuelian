@@ -148,12 +148,24 @@ export function compactInjectJs(source) {
  * @param {Function} restoreDomFn
  */
 function cleanupDxlDom(styleId, restoreDomFn) {
+  if (typeof window === 'object' && window && window.__dxlEnterTimer) {
+    try {
+      clearTimeout(window.__dxlEnterTimer);
+    } catch {
+      // 忽略清理计时器异常
+    }
+    delete window.__dxlEnterTimer;
+  }
   const styleEl = document.getElementById(styleId);
   if (styleEl) styleEl.remove();
   const html = document.documentElement;
   if (html) {
     html.removeAttribute('data-dxl-theme');
     html.removeAttribute('data-dxl-shift');
+    html.removeAttribute('data-dxl-entering');
+    html.removeAttribute('data-dxl-entered');
+    html.removeAttribute('data-dxl-art-ready');
+    html.removeAttribute('data-dxl-art-fade');
   }
   for (const el of document.querySelectorAll('[data-dxl-stage]')) {
     el.removeAttribute('data-dxl-stage');
@@ -202,7 +214,7 @@ export function buildInjectScript(
   };
 
   const prefix = INJECT_PREFIX;
-  const suffix = INJECT_SUFFIX;
+  const suffix = enableI18n ? INJECT_SUFFIX_WITH_I18N : INJECT_SUFFIX_NO_I18N;
   return `${prefix}\nconst CFG = ${JSON.stringify(config)};\n${suffix}`;
 }
 
@@ -225,23 +237,98 @@ const INJECT_PREFIX = compactInjectJs(`(() => {
     return { injected: false, skipped: 'foreign-url' };
   }`);
 
-const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(cleanupDxlDom.toString())};
+/**
+ * 构建首屏极速骨架注入脚本（仅含纯 CSS 色彩令牌与底色规则，不含 Base64 大图与汉化），
+ * 供两阶段启动在完整载荷就绪前先以最小体积上色并触发一次性柔滑入场过渡。
+ * @param {string} fastCss
+ * @param {object} [options]
+ * @param {boolean} [options.shift]
+ * @param {string} [options.version]
+ * @returns {string}
+ */
+export function buildFastPaintScript(fastCss, { shift = true, version = '0.1.0' } = {}) {
+  if (typeof fastCss !== 'string' || !fastCss.trim()) {
+    return '';
+  }
+  const config = {
+    styleId: 'dxl-antigravity-theme',
+    cssText: compactInjectCss(fastCss),
+    enableShift: Boolean(shift),
+    version: String(version || '0.1.0'),
+  };
+  return `${INJECT_PREFIX}\nconst FCFG = ${JSON.stringify(config)};\n${FAST_PAINT_SUFFIX}`;
+}
+
+const FAST_PAINT_SUFFIX = compactInjectJs(`const existing = document.getElementById(FCFG.styleId);
+  if (existing && existing.getAttribute('data-dxl-css-sig')) {
+    return { fastPainted: false, skipped: 'already-full' };
+  }
+  const html = document.documentElement;
+  if (html) {
+    html.setAttribute('data-dxl-theme', FCFG.version);
+    if (FCFG.enableShift) {
+      html.removeAttribute('data-dxl-shift');
+    } else {
+      html.setAttribute('data-dxl-shift', 'off');
+    }
+    const reduced =
+      typeof window === 'object' &&
+      window &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!reduced && !html.hasAttribute('data-dxl-entered')) {
+      html.setAttribute('data-dxl-entered', 'true');
+      html.setAttribute('data-dxl-entering', 'true');
+      if (typeof setTimeout === 'function') {
+        if (window.__dxlEnterTimer) {
+          try { clearTimeout(window.__dxlEnterTimer); } catch {}
+        }
+        window.__dxlEnterTimer = setTimeout(() => {
+          delete window.__dxlEnterTimer;
+          if (document.documentElement) {
+            document.documentElement.removeAttribute('data-dxl-entering');
+          }
+        }, 240);
+      }
+    }
+  }
+  const parent = document.head || document.documentElement;
+  if (parent) {
+    let styleEl = existing;
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = FCFG.styleId;
+      styleEl.setAttribute('data-dxl-fast', 'true');
+      styleEl.textContent = FCFG.cssText;
+      parent.appendChild(styleEl);
+    } else if (styleEl.textContent !== FCFG.cssText) {
+      styleEl.setAttribute('data-dxl-fast', 'true');
+      styleEl.textContent = FCFG.cssText;
+    }
+  }
+  return { fastPainted: true, version: FCFG.version };
+})();`);
+
+const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(cleanupDxlDom.toString())};
   const restoreI18nDom = ${compactInjectJs(restoreI18nDom.toString())};
-  const createI18nController = ${compactInjectJs(createI18nController.toString())};
 
   if (typeof window.__dxlCleanup === 'function') {
     try {
-      window.__dxlCleanup();
+      window.__dxlCleanup({ preserveEntered: true });
     } catch {
       // 忽略旧清理句柄异常
     }
   }
 
   let observer = null;
+  let observedTarget = null;
+  let rootObserver = null;
   let i18nCtrl = CFG.enableI18n ? createI18nController(CFG.i18nDict, CFG.version, restoreI18nDom) : null;
   let restoredI18nBody = null;
   CFG.i18nDict = null;
   const cssSig = CFG.version + ':' + CFG.cssText.length;
+  const readingUriMatch = CFG.cssText.match(/--dxl-reading-image\\s*:\\s*url\\((["']?)(data:image\\/[^"')]+)\\1\\)/);
+  const readingUri = readingUriMatch ? readingUriMatch[2] : '';
   let cachedStage = null;
   let cachedAvatar = null;
   let cachedAvatarInPrimary = false;
@@ -249,8 +336,149 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
   let rafPending = false;
   let mutating = false;
   let domListenerAttached = false;
+  let enterTimer = 0;
+  let artRevealGen = 0;
+  let artDecodeInFlight = false;
+  let artFallbackTimer = 0;
+  let artFadeTimer = 0;
+  let avatarRevealGen = 0;
+  let avatarFallbackTimer = 0;
+  let avatarFadeTimer = 0;
 
   const isLightTheme = () => Boolean(document.body && document.body.classList.contains('theme-light'));
+  const prefersReducedMotion = () =>
+    Boolean(
+      typeof window === 'object' &&
+      window &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    );
+
+  const clearEntranceTimer = () => {
+    if (enterTimer) {
+      clearTimeout(enterTimer);
+      enterTimer = 0;
+    }
+    if (typeof window === 'object' && window && window.__dxlEnterTimer) {
+      clearTimeout(window.__dxlEnterTimer);
+      delete window.__dxlEnterTimer;
+    }
+  };
+
+  const clearArtTimers = () => {
+    if (artFallbackTimer) {
+      clearTimeout(artFallbackTimer);
+      artFallbackTimer = 0;
+    }
+    if (artFadeTimer) {
+      clearTimeout(artFadeTimer);
+      artFadeTimer = 0;
+    }
+  };
+
+  const clearAvatarTimers = () => {
+    if (avatarFallbackTimer) {
+      clearTimeout(avatarFallbackTimer);
+      avatarFallbackTimer = 0;
+    }
+    if (avatarFadeTimer) {
+      clearTimeout(avatarFadeTimer);
+      avatarFadeTimer = 0;
+    }
+  };
+
+  const ensureEntranceTransition = () => {
+    const html = document.documentElement;
+    if (!html || prefersReducedMotion()) return;
+    const enteringNow = html.getAttribute('data-dxl-entering') === 'true';
+    const alreadyEntered = html.getAttribute('data-dxl-entered') === 'true';
+    if (alreadyEntered && !enteringNow) return;
+    html.setAttribute('data-dxl-entered', 'true');
+    if (!enteringNow) {
+      html.setAttribute('data-dxl-entering', 'true');
+    }
+    if (typeof setTimeout === 'function' && !enterTimer) {
+      if (typeof window === 'object' && window && window.__dxlEnterTimer) {
+        clearTimeout(window.__dxlEnterTimer);
+        delete window.__dxlEnterTimer;
+      }
+      enterTimer = setTimeout(() => {
+        enterTimer = 0;
+        if (document.documentElement) {
+          document.documentElement.removeAttribute('data-dxl-entering');
+        }
+      }, 240);
+    }
+  };
+
+  const ensureReadingArtReveal = () => {
+    const html = document.documentElement;
+    if (!html) return;
+    if (!isLightTheme()) {
+      artRevealGen += 1;
+      artDecodeInFlight = false;
+      clearArtTimers();
+      html.removeAttribute('data-dxl-art-ready');
+      html.removeAttribute('data-dxl-art-fade');
+      return;
+    }
+    if (html.getAttribute('data-dxl-art-ready') === 'true' || artDecodeInFlight) {
+      return;
+    }
+    const ImageCtor =
+      typeof Image === 'function'
+        ? Image
+        : typeof window === 'object' && window && typeof window.Image === 'function'
+          ? window.Image
+          : null;
+    if (!readingUri || !ImageCtor || prefersReducedMotion()) {
+      html.removeAttribute('data-dxl-art-fade');
+      html.setAttribute('data-dxl-art-ready', 'true');
+      return;
+    }
+    html.setAttribute('data-dxl-art-ready', 'false');
+    artDecodeInFlight = true;
+    const gen = ++artRevealGen;
+    let settled = false;
+    const reveal = () => {
+      if (settled || gen !== artRevealGen) return;
+      settled = true;
+      artDecodeInFlight = false;
+      clearArtTimers();
+      const rootEl = document.documentElement;
+      if (!rootEl) return;
+      if (!isLightTheme()) {
+        rootEl.removeAttribute('data-dxl-art-ready');
+        rootEl.removeAttribute('data-dxl-art-fade');
+        return;
+      }
+      rootEl.setAttribute('data-dxl-art-fade', 'true');
+      rootEl.setAttribute('data-dxl-art-ready', 'true');
+      if (typeof setTimeout === 'function') {
+        artFadeTimer = setTimeout(() => {
+          artFadeTimer = 0;
+          if (gen === artRevealGen && document.documentElement) {
+            document.documentElement.removeAttribute('data-dxl-art-fade');
+          }
+        }, 260);
+      }
+    };
+    if (typeof setTimeout === 'function') {
+      artFallbackTimer = setTimeout(reveal, 300);
+    }
+    try {
+      const img = new ImageCtor();
+      img.src = readingUri;
+      if (typeof img.decode === 'function') {
+        img.decode().then(reveal, reveal);
+      } else {
+        img.onload = reveal;
+        img.onerror = reveal;
+      }
+    } catch {
+      reveal();
+    }
+  };
 
   const ensureStyle = () => {
     const parent = document.head || document.documentElement;
@@ -271,6 +499,7 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
       if (styleEl.textContent !== CFG.cssText) {
         styleEl.textContent = CFG.cssText;
       }
+      styleEl.removeAttribute('data-dxl-fast');
       styleEl.setAttribute('data-dxl-css-sig', cssSig);
     }
   };
@@ -486,6 +715,36 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
     headerHost.prepend(badge);
     cachedAvatar = badge;
     cachedAvatarInPrimary = isPrimaryHost;
+    if (typeof img.decode === 'function' && !prefersReducedMotion()) {
+      clearAvatarTimers();
+      const gen = ++avatarRevealGen;
+      let avatarSettled = false;
+      badge.setAttribute('data-dxl-avatar-ready', 'false');
+      const revealAvatar = () => {
+        if (avatarSettled || gen !== avatarRevealGen) return;
+        avatarSettled = true;
+        clearAvatarTimers();
+        if (!badge.isConnected) return;
+        badge.setAttribute('data-dxl-avatar-fade', 'true');
+        badge.setAttribute('data-dxl-avatar-ready', 'true');
+        if (typeof setTimeout === 'function') {
+          avatarFadeTimer = setTimeout(() => {
+            avatarFadeTimer = 0;
+            if (gen === avatarRevealGen && badge.isConnected) {
+              badge.removeAttribute('data-dxl-avatar-fade');
+            }
+          }, 220);
+        }
+      };
+      if (typeof setTimeout === 'function') {
+        avatarFallbackTimer = setTimeout(revealAvatar, 220);
+      }
+      try {
+        img.decode().then(revealAvatar, revealAvatar);
+      } catch {
+        revealAvatar();
+      }
+    }
   };
 
   const syncI18n = () => {
@@ -501,8 +760,10 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
     if (mutating) return;
     mutating = true;
     try {
+      ensureEntranceTransition();
       ensureStyle();
       syncHtmlAttributes();
+      ensureReadingArtReveal();
       syncConversationMarkers();
       syncSidebarAvatar();
       syncI18n();
@@ -577,8 +838,13 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
 
   const ensureObserver = () => {
     const target = document.body || document.documentElement;
-    if (!target) return;
-    if (!observer && typeof MutationObserver === 'function') {
+    if (!target || typeof MutationObserver !== 'function') return;
+    if (observer && observedTarget !== target) {
+      observer.disconnect();
+      observer = null;
+      observedTarget = null;
+    }
+    if (!observer) {
       observer = new MutationObserver((mutations) => {
         if (mutating) return;
         restoreAddedNodesIfI18nOff(mutations);
@@ -592,16 +858,39 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
         attributes: true,
         attributeFilter: ['class'],
       });
+      observedTarget = target;
+    }
+    if (!rootObserver && document.documentElement) {
+      rootObserver = new MutationObserver(() => {
+        if (mutating) return;
+        if (document.body && document.body !== observedTarget) {
+          ensureObserver();
+          scheduleApply();
+        }
+      });
+      rootObserver.observe(document.documentElement, { childList: true });
     }
   };
 
-  const cleanup = () => {
+  const cleanup = (opts) => {
+    const keepEntered = Boolean(
+      opts &&
+      opts.preserveEntered &&
+      document.documentElement &&
+      document.documentElement.getAttribute('data-dxl-entered') === 'true',
+    );
     if (rafPending && rafId) {
       const cancel = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
       cancel(rafId);
     }
     rafPending = false;
     rafId = 0;
+    artRevealGen += 1;
+    artDecodeInFlight = false;
+    avatarRevealGen += 1;
+    clearEntranceTimer();
+    clearArtTimers();
+    clearAvatarTimers();
     cachedStage = null;
     cachedAvatar = null;
     cachedAvatarInPrimary = false;
@@ -609,6 +898,11 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
     if (observer) {
       observer.disconnect();
       observer = null;
+    }
+    observedTarget = null;
+    if (rootObserver) {
+      rootObserver.disconnect();
+      rootObserver = null;
     }
     if (domListenerAttached) {
       document.removeEventListener('DOMContentLoaded', onDomReady);
@@ -619,6 +913,9 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
       i18nCtrl = null;
     }
     cleanupDxlDom(CFG.styleId, restoreI18nDom);
+    if (keepEntered && document.documentElement) {
+      document.documentElement.setAttribute('data-dxl-entered', 'true');
+    }
     if (window.__dxlCleanup === cleanup) {
       delete window.__dxlCleanup;
     }
@@ -652,6 +949,9 @@ const INJECT_SUFFIX = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(c
     conflicts,
   };
 })();`);
+
+const INJECT_SUFFIX_WITH_I18N = `${compactInjectJs(`const createI18nController = ${compactInjectJs(createI18nController.toString())};`)}\n${INJECT_SUFFIX_BODY}`;
+const INJECT_SUFFIX_NO_I18N = `const createI18nController = null;\n${INJECT_SUFFIX_BODY}`;
 
 /**
  * 卸载脚本表达式：清理样式节点、观察器、舞台属性、侧边栏头像与界面汉化痕迹。

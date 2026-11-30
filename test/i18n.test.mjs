@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { buildThemeCss, loadThemeAssets } from '../src/assets.js';
 import { REMOVE_EXPRESSION, buildInjectScript } from '../src/cdp.js';
-import { loadI18nDictionary, normalizeOverrideDict, restoreI18nDom } from '../src/i18n.js';
+import { createI18nController, loadI18nDictionary, normalizeOverrideDict, restoreI18nDom } from '../src/i18n.js';
 import { injectOnce, parseCliArgs, prepareRuntimePayload, startWatch } from '../src/runner.js';
 import { startMockCdpServer } from './helpers/mock-cdp.mjs';
 import { createMockAntigravityPage } from './helpers/mock-dom.mjs';
@@ -17,6 +17,123 @@ function appendText(doc, parent, text) {
   parent.appendChild(tn);
   return tn;
 }
+
+function createSlicedPage(size = 320) {
+  const page = createMockAntigravityPage();
+  const { document, window } = page;
+  const frames = new Map();
+  const timers = new Map();
+  let id = 0;
+  let now = 0;
+  window.performance = { now: () => (now += 7) };
+  window.requestAnimationFrame = (cb) => {
+    frames.set(++id, cb);
+    return id;
+  };
+  window.cancelAnimationFrame = (key) => frames.delete(key);
+  window.setTimeout = (cb, delay) => {
+    assert.equal(delay, 80);
+    timers.set(++id, cb);
+    return id;
+  };
+  window.clearTimeout = (key) => timers.delete(key);
+  page.evaluate('Object.assign(globalThis, window)');
+  const controller = page.evaluate(`(${createI18nController})({Settings:"设置"}, "1", ${restoreI18nDom})`);
+  const labels = Array.from({ length: size }, () => appendText(document, document.body, 'Settings'));
+  const nav = document.createElement('nav');
+  nav.setAttribute('role', 'navigation');
+  nav.setAttribute('title', 'Settings');
+  document.body.appendChild(nav);
+  const label = appendText(document, nav, 'Settings');
+  return { page, controller, frames, timers, labels, nav, label };
+}
+
+test('首次分片优先遍历导航一次，并在后续帧与后台定时器中完成大 DOM', () => {
+  const { page, controller, frames, timers, labels, nav, label } = createSlicedPage();
+  controller.ensureStarted();
+  assert.equal(label.nodeValue, '设置');
+  assert.equal(nav.getAttribute('title'), '设置');
+  assert.equal(labels.at(-1).nodeValue, 'Settings');
+  assert.ok(labels.some((node) => node.nodeValue === '设置'));
+  assert.ok(page.observers[0].connected);
+  let reads = 0;
+  Object.defineProperty(label, 'nodeValue', { get() { reads++; return '设置'; } });
+  let slices = 0;
+  while (frames.size || timers.size) {
+    assert.equal(frames.size, 1);
+    assert.equal(timers.size, 1);
+    const queue = slices++ % 2 ? timers : frames;
+    const [id, resume] = queue.entries().next().value;
+    queue.delete(id);
+    resume();
+    assert.ok(slices < labels.length);
+  }
+  assert.ok(slices >= 2);
+  assert.ok(labels.every((node) => node.nodeValue === '设置'));
+  assert.equal(reads, 0);
+});
+
+test('首次分片期间 stop 取消回调，还原文本与属性，迟到的回调无效', () => {
+  const { controller, frames, timers, labels, nav, label } = createSlicedPage();
+  controller.ensureStarted();
+  const stale = [...frames.values(), ...timers.values()];
+  assert.equal(stale.length, 2);
+  assert.equal(label.nodeValue, '设置');
+  controller.stop({ restore: true });
+  for (const resume of stale) resume();
+  assert.equal(frames.size + timers.size, 0);
+  assert.ok(labels.every((node) => node.nodeValue === 'Settings'));
+  assert.equal(label.nodeValue, 'Settings');
+  assert.equal(nav.getAttribute('title'), 'Settings');
+  assert.equal(nav.hasAttribute('data-dxl-orig-title'), false);
+});
+
+test('首次分片前已挂载观察器，小 DOM 当次完成，换 body 后旧游标失效', () => {
+  const { page, controller, frames, timers, labels } = createSlicedPage();
+  const { document } = page;
+  const originalQuery = document.body.querySelectorAll.bind(document.body);
+  document.body.querySelectorAll = (selector) => {
+    assert.ok(page.observers[0]?.connected);
+    return originalQuery(selector);
+  };
+  controller.ensureStarted();
+  const stale = [...frames.values(), ...timers.values()];
+  const before = labels.map((node) => node.nodeValue);
+  document.body.remove();
+  document.body = document.createElement('body');
+  document.documentElement.appendChild(document.body);
+  const label = appendText(document, document.body, 'Settings');
+  controller.ensureStarted();
+  assert.equal(label.nodeValue, '设置');
+  assert.equal(page.observers[0].connected, false);
+  assert.ok(page.observers[1].connected);
+  assert.equal(frames.size + timers.size, 0);
+  for (const resume of stale) resume();
+  assert.deepEqual(labels.map((node) => node.nodeValue), before);
+});
+
+test('首次分片对纯元素列表计时，等待期间新增的导航文本由增量扫描翻译', () => {
+  const { page, controller, frames, timers, nav } = createSlicedPage(0);
+  const { document } = page;
+  const buttons = Array.from({ length: 200 }, () => {
+    const button = document.createElement('button');
+    button.setAttribute('title', 'Settings');
+    document.body.appendChild(button);
+    return button;
+  });
+  controller.ensureStarted();
+  assert.equal(buttons[0].getAttribute('title'), '设置');
+  assert.equal(buttons.at(-1).getAttribute('title'), 'Settings');
+  const added = appendText(document, nav, 'Settings');
+  page.observers[0].cb([{ type: 'childList', target: nav, addedNodes: [added] }]);
+  assert.equal(frames.size, 2);
+  for (const callback of [...frames.values()]) callback();
+  assert.equal(added.nodeValue, '设置');
+  controller.scanAndTranslate(document.body);
+  assert.ok(buttons.every((button) => button.getAttribute('title') === '设置'));
+  controller.stop({ restore: false });
+  assert.equal(frames.size + timers.size, 0);
+});
 
 test('normalizeOverrideDict 与 loadI18nDictionary 正确加载基础词典、跳过注释键并按顺序合并覆盖', () => {
   const loaded = loadI18nDictionary({ rootDir: ROOT });

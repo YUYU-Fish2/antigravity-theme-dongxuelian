@@ -40,6 +40,7 @@ import {
 import {
   PLUGIN_ID,
   buildPluginPanelHtml,
+  buildSidecarEntrySource,
   buildSidecarManifest,
   getPluginPaths,
   getPluginStatus,
@@ -50,6 +51,17 @@ import { getPayloadCacheScriptPath } from '../src/runner.js';
 import { createMockAntigravityPage } from './helpers/mock-dom.mjs';
 
 const ROOT = new URL('../', import.meta.url);
+
+test('Sidecar 在加载项目模块前启用数据目录的 V8 编译缓存', () => {
+  const source = buildSidecarEntrySource();
+  assert.doesNotMatch(source, /from ['"]\.\./);
+  const enable = source.indexOf('nodeModule.enableCompileCache?.(COMPILE_CACHE_DIR)');
+  assert.ok(enable >= 0);
+  assert.ok(source.includes(`'${PLUGIN_ID}-compile-cache'`));
+  for (const module of ['watch', 'cdp-client']) {
+    assert.ok(source.indexOf(`import('../../src/${module}.js')`) > enable, module);
+  }
+});
 
 function isolatedHomeEnv(home) {
   return {
@@ -86,6 +98,26 @@ async function assertSingleRead(file, operation) {
     syncBuiltinESMExports();
   }
 }
+
+test('uninstallPlugin 清理插件专属骨架缓存与 V8 编译缓存且不误删无关目录', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dxl-plugin-cache-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const paths = getPluginPaths({ home, env: {} });
+  const fastCache = join(paths.dataDir, 'payload-cache.fast.js');
+  const foreignCache = join(paths.dataDir, 'compile-cache');
+  mkdirSync(paths.compileCacheDir, { recursive: true });
+  mkdirSync(foreignCache, { recursive: true });
+  writeFileSync(join(paths.compileCacheDir, 'bytecode'), 'cached');
+  writeFileSync(join(foreignCache, 'other-app'), 'keep');
+  writeFileSync(fastCache, '');
+  await uninstallPlugin({
+    home, env: {}, platform: 'darwin', portFile: join(home, 'missing-port'),
+    logger: { log() {}, warn() {} },
+  });
+  assert.equal(existsSync(fastCache), false);
+  assert.equal(existsSync(paths.compileCacheDir), false);
+  assert.equal(existsSync(join(foreignCache, 'other-app')), true, '不得删除同名非本插件归属的 compile-cache 目录');
+});
 
 for (const operation of [installPlugin, uninstallPlugin]) {
   test(operation.name + ' 遇到无效宿主配置时保留原文件和插件目录', async (t) => {

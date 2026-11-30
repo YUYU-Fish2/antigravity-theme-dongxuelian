@@ -1331,3 +1331,113 @@ test('启动提速优化：startWatch 解耦首屏注入与新文档预注册、
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('丝滑启动：两阶段骨架抢先上色、完整包无缝接管、预解码防陈旧回调与卸载零残留', async () => {
+  const { buildFastCss } = await import('../src/assets.js');
+  const { buildFastPaintScript } = await import('../src/cdp.js');
+  const { getPayloadCacheFastPath } = await import('../src/runner.js');
+
+  // 1. 骨架脚本体量轻巧、无 Base64、先上色不占位 __dxlCleanup，被完整包接管且热重载不重播入场过渡
+  const fastCss = buildFastCss({ rootDir: ROOT });
+  const fastScript = buildFastPaintScript(fastCss, { shift: true, version: '0.1.0' });
+  assert.ok(fastScript.length > 500 && fastScript.length < 25_000, `骨架脚本应 <25KB（实际 ${fastScript.length} B）`);
+  assert.equal(fastScript.includes('data:image/webp;base64,'), false);
+
+  const page = createMockAntigravityPage({ light: true });
+  let resolveArtDecode = null;
+  page.window.Image = class MockImage {
+    decode() {
+      return new Promise((r) => {
+        resolveArtDecode = r;
+      });
+    }
+  };
+  const stage1Res = page.evaluate(fastScript);
+  assert.equal(stage1Res.fastPainted, true);
+  assert.equal(page.document.documentElement.getAttribute('data-dxl-entering'), 'true');
+  assert.equal(page.document.documentElement.getAttribute('data-dxl-entered'), 'true');
+  assert.equal(page.window.__dxlCleanup, undefined, '骨架脚本不应占用 window.__dxlCleanup');
+
+  const assets = loadThemeAssets(ROOT);
+  const fullCss = buildThemeCss({ rootDir: ROOT, assets });
+  const fullScript = buildInjectScript(fullCss, {
+    avatarDataUri: assets.avatar.dataUri,
+    avatar: true,
+    shift: true,
+    i18n: false,
+    version: '0.1.0',
+  });
+  const stage2Res = page.evaluate(fullScript);
+  assert.equal(stage2Res.injected, true);
+  assert.equal(page.document.documentElement.getAttribute('data-dxl-art-ready'), 'false', '图片解码前应先隐藏立绘防突兀弹出');
+
+  // 2. 卸载后再兑现陈旧 decode() Promise，绝不应重新写回任何 data-dxl-* 属性
+  page.evaluate(REMOVE_EXPRESSION);
+  assert.equal(page.document.documentElement.getAttribute('data-dxl-entering'), null);
+  assert.equal(page.document.documentElement.getAttribute('data-dxl-entered'), null);
+  assert.equal(page.document.documentElement.getAttribute('data-dxl-art-ready'), null);
+  assert.equal(page.document.documentElement.getAttribute('data-dxl-art-fade'), null);
+  resolveArtDecode?.();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(page.document.documentElement.getAttribute('data-dxl-art-ready'), null);
+  assert.equal(page.document.documentElement.getAttribute('data-dxl-art-fade'), null);
+
+  // 3. 热缓存落盘含独立 .fast.js 骨架文件且元数据仍 <4KB；骨架损坏仅降级单阶段，不破坏完整热缓存命中
+  const dir = mkdtempSync(join(tmpdir(), 'dxl-fast-stage-'));
+  const cacheFile = join(dir, 'payload-cache.json');
+  const fastCacheFile = getPayloadCacheFastPath(cacheFile);
+  const portFile = join(dir, 'DevToolsActivePort');
+  const pidFile = join(dir, '.watch.pid');
+  const domMap = new Map();
+  const server = await startMockCdpServer({
+    onEvaluate: (pageState, expression) => {
+      if (!domMap.has(pageState.id)) {
+        domMap.set(pageState.id, createMockAntigravityPage({ light: true }));
+      }
+      return domMap.get(pageState.id).evaluate(expression);
+    },
+  });
+  server.addPage({ id: 'two-stage-win', title: 'Antigravity TwoStage' });
+  writeFileSync(portFile, `${server.port}\n`, 'utf8');
+
+  try {
+    const compiled = prepareRuntimePayload({ rootDir: ROOT, i18n: false, cacheFile });
+    assert.equal(existsSync(fastCacheFile), true);
+    assert.ok(statSync(cacheFile).size < 4096, '含骨架元数据的 payload-cache.json 仍应小于 4KB');
+    assert.ok(compiled.fastScript.length > 0);
+
+    const watcher = await startWatch({
+      rootDir: ROOT,
+      portFile,
+      pidFile,
+      payloadCacheFile: cacheFile,
+      watchCoreAssets: false,
+      i18n: false,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    try {
+      const pageState = server.getPageState('two-stage-win');
+      assert.equal(pageState.evaluations.length, 2, '首次挂载命中含骨架的热缓存时应先发轻骨架再发完整包');
+      assert.equal(pageState.evaluations[0], compiled.fastScript);
+      assert.equal(pageState.evaluations[1], compiled.script);
+      const regDeadline = Date.now() + 1000;
+      while (pageState.docScripts.size < 1 && Date.now() < regDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(pageState.docScripts.size, 1, '新文档预注册仍应只注册完整单包');
+      assert.equal(Array.from(pageState.docScripts.values())[0], compiled.script);
+    } finally {
+      await watcher.stop();
+    }
+
+    // 破坏骨架缓存文件不应导致完整缓存失效
+    writeFileSync(fastCacheFile, 'corrupted-fast', 'utf8');
+    const degraded = prepareRuntimePayload({ rootDir: ROOT, i18n: false, cacheFile });
+    assert.equal(degraded.fromCache, true);
+    assert.equal(degraded.fastScript, '');
+    assert.equal(degraded.script, compiled.script);
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

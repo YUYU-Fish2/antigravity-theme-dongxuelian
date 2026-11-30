@@ -29,6 +29,8 @@ import {
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_I18N_PATH = 'assets/i18n/zh-CN.json';
 const DEFAULT_OVERRIDE_PATH = 'user/i18n.override.json';
+const ROLLBACK_FAST_EXPRESSION =
+  "(() => { const s = document.getElementById('dxl-antigravity-theme'); if (!s || s.getAttribute('data-dxl-css-sig') || s.getAttribute('data-dxl-fast') !== 'true') return false; if (typeof window === 'object' && window && window.__dxlEnterTimer) { try { clearTimeout(window.__dxlEnterTimer); } catch {} delete window.__dxlEnterTimer; } s.remove(); const h = document.documentElement; if (h) { h.removeAttribute('data-dxl-theme'); h.removeAttribute('data-dxl-shift'); h.removeAttribute('data-dxl-entering'); h.removeAttribute('data-dxl-entered'); } return true; })()";
 
 export function resolveRootPath(rootDir = DEFAULT_ROOT) {
   if (rootDir instanceof URL) {
@@ -94,7 +96,7 @@ export function computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, i
     }
   }
   return JSON.stringify({
-    cacheFormatVersion: 2,
+    cacheFormatVersion: 3,
     resolvedRoot,
     avatar: Boolean(avatar),
     shift: Boolean(shift),
@@ -115,12 +117,68 @@ export function getPayloadCacheScriptPath(cacheFile) {
 }
 
 /**
+ * 推导首屏极速骨架脚本独立缓存文件路径（与 `.json` / `.js` 配套，可选降级）。
+ * @param {string} cacheFile
+ * @returns {string}
+ */
+export function getPayloadCacheFastPath(cacheFile) {
+  if (typeof cacheFile !== 'string' || !cacheFile) return '';
+  return cacheFile.endsWith('.json') ? `${cacheFile.slice(0, -5)}.fast.js` : `${cacheFile}.fast.js`;
+}
+
+function readOptionalFastScript(cacheFile, cached) {
+  if (
+    typeof cached?.fastScriptFile !== 'string' ||
+    !cached.fastScriptFile ||
+    typeof cached?.fastScriptSha256 !== 'string' ||
+    !cached.fastScriptSha256
+  ) {
+    return '';
+  }
+  try {
+    const fastScript = readFileSync(join(dirname(cacheFile), basename(cached.fastScriptFile)), 'utf8');
+    if (
+      fastScript &&
+      createHash('sha256').update(fastScript).digest('hex') === cached.fastScriptSha256.toLowerCase()
+    ) {
+      return fastScript;
+    }
+  } catch {
+    // 骨架缓存缺失或损坏时自动降级为单阶段完整注入，不触发完整重编译
+  }
+  return '';
+}
+
+/**
+ * 仅校验指纹并读取轻量化首屏骨架缓存（不读取完整大脚本），供两阶段启动抢先上色。
+ * @param {object} params
+ * @returns {{ fingerprint: string, fastScript: string, version: string|null }}
+ */
+export function readHotFastPayloadCache({ resolvedRoot, avatar, shift, i18n, i18nOverride, cacheFile }) {
+  const fingerprint = computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, i18nOverride });
+  if (!cacheFile || !existsSync(cacheFile)) {
+    return { fingerprint, fastScript: '', version: null };
+  }
+  try {
+    const cached = JSON.parse(readFileSync(cacheFile, 'utf8'));
+    if (!cached || cached.fingerprint !== fingerprint || typeof cached.version !== 'string') {
+      return { fingerprint, fastScript: '', version: null };
+    }
+    const fastScript = readOptionalFastScript(cacheFile, cached);
+    return { fingerprint, fastScript, version: fastScript ? cached.version : null };
+  } catch {
+    return { fingerprint, fastScript: '', version: null };
+  }
+}
+
+/**
  * 单次校验热缓存指纹并读取已编译脚本文本；未命中或损坏时返回 `{ fingerprint, payload: null }` 供上层直接复用于写入。
  * @param {object} params
- * @returns {{ fingerprint: string, payload: { css: string, script: string, version: string, fromCache: true } | null }}
+ * @returns {{ fingerprint: string, payload: { css: string, script: string, fastScript: string, version: string, fromCache: true } | null }}
  */
-export function readHotPayloadCache({ resolvedRoot, avatar, shift, i18n, i18nOverride, cacheFile }) {
-  const fingerprint = computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, i18nOverride });
+export function readHotPayloadCache({ resolvedRoot, avatar, shift, i18n, i18nOverride, cacheFile, precomputedFingerprint }) {
+  const fingerprint =
+    precomputedFingerprint ?? computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, i18nOverride });
   if (!cacheFile || !existsSync(cacheFile)) {
     return { fingerprint, payload: null };
   }
@@ -143,7 +201,8 @@ export function readHotPayloadCache({ resolvedRoot, avatar, shift, i18n, i18nOve
       (typeof cached.scriptSha256 === 'string' &&
         createHash('sha256').update(script).digest('hex') === cached.scriptSha256.toLowerCase())
     )) {
-      return { fingerprint, payload: { css: '', script, version: cached.version, fromCache: true } };
+      const fastScript = readOptionalFastScript(cacheFile, cached);
+      return { fingerprint, payload: { css: '', script, fastScript, version: cached.version, fromCache: true } };
     }
   } catch {
     // 缓存损坏时回退重新编译
@@ -455,9 +514,9 @@ export async function startWatch(options = {}) {
   let compilerPromise = null;
   const loadCompiler = () => (compilerPromise ??= import('./runner.js'));
 
-  const compilePayload = async () => {
+  const compilePayload = async (initialFingerprint) => {
     // 命中双文件热缓存时直接读取编译产物，跳过加载 i18n/assets/cdp 构建器，降低冷启动耗时与堆占用
-    let precomputedFingerprint;
+    let precomputedFingerprint = initialFingerprint;
     if (payloadCacheFile) {
       const { payload, fingerprint } = readHotPayloadCache({
         resolvedRoot,
@@ -466,6 +525,7 @@ export async function startWatch(options = {}) {
         i18n,
         i18nOverride,
         cacheFile: payloadCacheFile,
+        precomputedFingerprint,
       });
       precomputedFingerprint = fingerprint;
       if (payload) {
@@ -499,6 +559,8 @@ export async function startWatch(options = {}) {
   let cssTimer = null;
   let portTimer = null;
   let retryTimer = null;
+  let pageRetryTimer = null;
+  let pageRetryAttempt = 0;
   let reconnectTimer = null;
   const PORT_READY_BACKOFF_MS = [40, 100, 250, 600, 1500];
   const fsWatchers = [];
@@ -678,20 +740,54 @@ export async function startWatch(options = {}) {
       const discovery = ensureBrowserDiscovery(targetPort, browserWsPath).catch(() => {});
       const unattached = pages.filter((page) => !attached.has(page.id));
       if (!stopped && unattached.length > 0) {
-        let payload = initialPayload;
-        initialPayload = null;
-        if (!payload) {
+        let fastScript = '';
+        let fastFingerprint;
+        let fullPayloadPromise = null;
+        if (initialPayload) {
+          const ready = initialPayload;
+          initialPayload = null;
+          fastScript = ready.fastScript || '';
+          const escapedScript = JSON.stringify(ready.script);
+          fullPayloadPromise = Promise.resolve({ ...ready, escapedScript });
+        } else if (payloadCacheFile) {
+          // 优先仅校验并读取极轻骨架（<10KB），在读取/校验 880KB 完整载荷前就能先上色
+          const fastHit = readHotFastPayloadCache({
+            resolvedRoot,
+            avatar,
+            shift,
+            i18n,
+            i18nOverride,
+            cacheFile: payloadCacheFile,
+          });
+          fastFingerprint = fastHit.fingerprint;
+          fastScript = fastHit.fastScript;
+        }
+
+        const getFullPayload = () => {
+          if (!fullPayloadPromise) {
+            fullPayloadPromise = compilePayload(fastFingerprint).then((compiled) => ({
+              ...compiled,
+              escapedScript: JSON.stringify(compiled.script),
+            }));
+          }
+          return fullPayloadPromise;
+        };
+
+        if (!fastScript && !fullPayloadPromise) {
           try {
-            payload = await compilePayload();
+            const compiled = await getFullPayload();
+            fastScript = compiled.fastScript || '';
           } catch (err) {
             logger.warn(`[冬雪莲] 运行时载荷编译失败：${err.message}`);
             await discovery;
             return needsCatchUp;
           }
         }
+
+        const escapedFastScript = fastScript ? JSON.stringify(fastScript) : '';
         const versionAtInject = payloadVersion;
         const pendingPageIds = new Set();
-        const escapedScript = JSON.stringify(payload.script);
+        let hadPageFailure = false;
         let activeRegisters = 0;
         const registerWaiters = [];
         const scheduleRegister = (task) => new Promise((resolveReg, rejectReg) => {
@@ -715,19 +811,46 @@ export async function startWatch(options = {}) {
           }
           pendingPageIds.add(page.id);
           const session = new CdpSession(page.webSocketDebuggerUrl, { WebSocketImpl, timeoutMs });
+          let fastAppliedOnPage = false;
+          const rollbackFastIfOwned = async () => {
+            if (!fastAppliedOnPage) return;
+            fastAppliedOnPage = false;
+            await session.evaluate(ROLLBACK_FAST_EXPRESSION).catch(() => {});
+          };
           try {
             await session.connect();
             if (stopped) {
               await session.close().catch(() => {});
               return;
             }
-            const { scriptId, registerPromise } = await injectPageSession(session, payload.script, {
+            if (escapedFastScript) {
+              const runFast = session.evaluateRaw
+                ? session.evaluateRaw(escapedFastScript)
+                : session.evaluate(fastScript);
+              const fastRes = await runFast.catch(() => null);
+              if (fastRes?.fastPainted) {
+                fastAppliedOnPage = true;
+              }
+              if (stopped) {
+                await rollbackFastIfOwned();
+                await session.close().catch(() => {});
+                return;
+              }
+            }
+            const full = await getFullPayload();
+            if (stopped) {
+              await rollbackFastIfOwned();
+              await session.close().catch(() => {});
+              return;
+            }
+            const { scriptId, registerPromise } = await injectPageSession(session, full.script, {
               pageLabel: page.title || page.id,
               logger,
               deferNewDocument: true,
-              escapedScript,
+              escapedScript: full.escapedScript,
               scheduleRegister,
             });
+            fastAppliedOnPage = false;
             if (stopped) {
               await session.close().catch(() => {});
               return;
@@ -755,12 +878,28 @@ export async function startWatch(options = {}) {
             }
             logger.log(`[冬雪莲] 已挂载并注入页面：${page.title || page.id}`);
           } catch (err) {
+            hadPageFailure = true;
+            await rollbackFastIfOwned();
             await session.close().catch(() => {});
             logger.warn(`[冬雪莲] 注入页面失败（${page.id}）：${err.message}`);
           } finally {
             pendingPageIds.delete(page.id);
           }
         });
+        if (hadPageFailure && !stopped) {
+          if (pageRetryAttempt < 3 && !pageRetryTimer) {
+            const delayMs = 250 * 2 ** pageRetryAttempt;
+            pageRetryAttempt += 1;
+            pageRetryTimer = setTimeout(() => {
+              pageRetryTimer = null;
+              if (!stopped) void syncNow();
+            }, delayMs);
+          }
+        } else {
+          pageRetryAttempt = 0;
+          clearTimeout(pageRetryTimer);
+          pageRetryTimer = null;
+        }
       }
       await discovery;
       if (!stopped) {
@@ -1041,6 +1180,7 @@ export async function startWatch(options = {}) {
     clearTimeout(cssTimer);
     clearTimeout(portTimer);
     clearTimeout(retryTimer);
+    clearTimeout(pageRetryTimer);
     clearTimeout(reconnectTimer);
     for (const watcher of fsWatchers) {
       try {
