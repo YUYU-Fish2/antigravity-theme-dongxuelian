@@ -1564,3 +1564,188 @@ test('启动与渲染优化：未命中文本增量负向缓存跳过重复计�
   assert.equal(upperText.nodeValue, 'OPEN PANEL');
   assert.equal(unmappedText.nodeValue, 'New');
 });
+
+test('Antigravity 2.37.0 专项回归：Plan 步骤进度、自定义项 Token 预算、远程自动化与新增高风险容器保护及可逆还原', () => {
+  const page = createMockAntigravityPage({ light: true });
+  const { document, elements } = page;
+  const { dict } = loadI18nDictionary({ rootDir: ROOT });
+
+  const box = document.createElement('div');
+  elements.sidebar.appendChild(box);
+
+  // 1. 静态词条与 2.37.0 实时 DOM 新增项
+  const tOpenNew = appendText(document, box, 'Opens the New Conversation screen for this project');
+  const tRemoteAuto = appendText(document, box, 'Set up or change a remote automation in chat');
+  const tCreds = appendText(document, box, 'Credentials');
+  const tDraft = appendText(document, box, '1 Draft');
+  const tVoice = appendText(document, box, "Choose Antigravity's Voice");
+
+  // 2. 数字开头动态模板（Plan 步骤条、Token 预算、工具启用/禁用、表格行数、Diff 行数、后台 Agent）
+  const tStepsPlain = appendText(document, box, '4/4 steps');
+  const tStepsMixed = appendText(document, box, '3/5 steps · 1 failed · 1 skipped');
+  const tStepsDone = appendText(document, box, '2 of 4 steps done');
+  const tRuleBudget = appendText(
+    document,
+    box,
+    '2 rules exceeded the rules budget and were demoted from full inline content to a file-path pointer.',
+  );
+  const tItemBudget = appendText(
+    document,
+    box,
+    '3 items in Skills exceeded the customization budget and were excluded from context.',
+  );
+  const tMcpToolsBudget = appendText(
+    document,
+    box,
+    '5 tools in this MCP server (1,240 tokens) exceeded the customization budget and were excluded from context.',
+  );
+  const tToolsEnabled = appendText(document, box, '12 tools enabled');
+  const tToolsDisabled = appendText(document, box, '1 tool disabled');
+  const tRowsRange = appendText(document, box, '25 / 100 rows');
+  const tDiffLines = appendText(document, box, '14 lines added, 3 lines removed');
+  const tBgAgents = appendText(
+    document,
+    box,
+    '2 agents are working quietly in the background. Anything that needs your input will show up here.',
+  );
+
+  // 3. 通用动态模板（Token 预算单句、括号步数、行号、插件/合集包、SSH、远程登录、精确名词白名单）
+  const tRuleExceed = appendText(
+    document,
+    box,
+    'Exceeded the rules token budget. Full rule content (4,200 tokens) was replaced with a lightweight file-path pointer in context.',
+  );
+  const tParenSteps = appendText(document, box, '(6 steps)');
+  const tLineRange = appendText(document, box, 'Line 10 → 24');
+  const tTurnNum = appendText(document, box, 'Turn 3');
+  const tSshSignIn = appendText(document, box, "You're signing in on devbox-01. Your sign-in stays on that machine.");
+  const tSeeMorePlugins = appendText(document, box, 'See 4 more plugins');
+  const tLoadingSkills = appendText(document, box, 'Loading skills...');
+  const tNoRemote = appendText(document, box, 'No remote workspaces');
+  const tExpLower = appendText(document, box, 'Canvas Mode (experimental)');
+
+  // 4. 属性动态规则（Plan 按钮、Conversation/Workspace 前缀、Header 栏、工具开关、配色、标签页）
+  const planBtn = document.createElement('button');
+  planBtn.setAttribute('aria-label', '4/4 steps. Show plan');
+  planBtn.setAttribute('title', 'Review header');
+  box.appendChild(planBtn);
+
+  const planHideBtn = document.createElement('button');
+  planHideBtn.setAttribute('aria-label', '2/5 steps · 1 failed. Hide plan');
+  box.appendChild(planHideBtn);
+
+  const convRow = document.createElement('a');
+  convRow.setAttribute('aria-label', 'Conversation: Local ChatGPT Integration Control');
+  box.appendChild(convRow);
+
+  const toolToggle = document.createElement('button');
+  toolToggle.setAttribute('aria-label', 'Disable search_web tool for github');
+  box.appendChild(toolToggle);
+
+  const tabBtn = document.createElement('button');
+  tabBtn.setAttribute('aria-label', 'Terminal tab, Running');
+  box.appendChild(tabBtn);
+
+  const sideQBtn = document.createElement('button');
+  sideQBtn.setAttribute('aria-label', 'Edit side question title: Why did build fail?');
+  box.appendChild(sideQBtn);
+
+  const editChatBtn = document.createElement('button');
+  editChatBtn.setAttribute('aria-label', 'Edit Daily Sync in chat');
+  box.appendChild(editChatBtn);
+
+  const nameInput = document.createElement('input');
+  nameInput.setAttribute('placeholder', 'Enter Workspace name...');
+  box.appendChild(nameInput);
+
+  // 5. 新增高风险用户/Agent 内容容器保护（绝不可被翻译）
+  const protectedNodes = [
+    ['step-plan-item', 'Settings'],
+    ['session-live-thinking-body', 'Loading skills...'],
+    ['ask-question-header-text', 'Move Conversation'],
+    ['ask-question-option-text', 'Credentials'],
+    ['context-provider-hover-card-title', 'Task Log'],
+    ['context-provider-hover-card-description', 'Not running'],
+    ['context-provider-hover-card-link', 'Open in Remote'],
+    ['running-group-title', 'Review'],
+    ['doc-row-title', 'History'],
+    ['voice-picker-name', 'Preview'],
+    ['plugin-detail-footer-author', 'Settings'],
+    ['session-reaction-reactor-row', 'Agent'],
+  ].map(([testId, text]) => {
+    const el = document.createElement('div');
+    el.setAttribute('data-testid', testId);
+    const tn = appendText(document, el, text);
+    box.appendChild(el);
+    return { testId, text, tn };
+  });
+
+  const css = buildThemeCss({ rootDir: ROOT });
+  const script = buildInjectScript(css, {
+    avatar: false,
+    shift: true,
+    i18n: true,
+    i18nDict: dict,
+    version: '2.37.0-test',
+  });
+  page.evaluate(script);
+
+  // 校验静态词条
+  assert.equal(tOpenNew.nodeValue, '打开此项目的新建对话界面');
+  assert.equal(tRemoteAuto.nodeValue, '在对话中配置或修改远程自动化');
+  assert.equal(tCreds.nodeValue, '凭据');
+  assert.equal(tDraft.nodeValue, '1 个草稿');
+  assert.equal(tVoice.nodeValue, '选择 Antigravity 语音');
+
+  // 校验数字动态规则
+  assert.equal(tStepsPlain.nodeValue, '4/4 步');
+  assert.equal(tStepsMixed.nodeValue, '3/5 步 · 1 项失败 · 1 项已跳过');
+  assert.equal(tStepsDone.nodeValue, '已完成 2 / 4 步');
+  assert.equal(tRuleBudget.nodeValue, '2 条规则超出规则预算，已从完整内联内容降级为文件路径指针。');
+  assert.equal(tItemBudget.nodeValue, 'Skills 中的 3 项超出自定义预算，已从上下文中排除。');
+  assert.equal(tMcpToolsBudget.nodeValue, '此 MCP 服务器中的 5 个工具（1,240 tokens）超出自定义预算，已从上下文中排除。');
+  assert.equal(tToolsEnabled.nodeValue, '已启用 12 个工具');
+  assert.equal(tToolsDisabled.nodeValue, '已禁用 1 个工具');
+  assert.equal(tRowsRange.nodeValue, '25 / 100 行');
+  assert.equal(tDiffLines.nodeValue, '新增 14 行，删除 3 行');
+  assert.equal(tBgAgents.nodeValue, '2 个 Agent 正在后台静默运行。需要您输入的内容将显示在这里。');
+
+  // 校验通用动态规则
+  assert.equal(
+    tRuleExceed.nodeValue,
+    '超出规则 Token 预算。完整规则内容（4,200 tokens）已替换为上下文中的轻量文件路径指针。',
+  );
+  assert.equal(tParenSteps.nodeValue, '（6 步）');
+  assert.equal(tLineRange.nodeValue, '第 10 → 24 行');
+  assert.equal(tTurnNum.nodeValue, '第 3 轮');
+  assert.equal(tSshSignIn.nodeValue, '您正在 devbox-01 上登录，登录状态仅保留在该机器上。');
+  assert.equal(tSeeMorePlugins.nodeValue, '再查看 4 项插件');
+  assert.equal(tLoadingSkills.nodeValue, '正在加载技能…');
+  assert.equal(tNoRemote.nodeValue, '暂无远程工作区');
+  assert.equal(tExpLower.nodeValue, 'Canvas Mode（实验性）');
+
+  // 校验属性动态规则
+  assert.equal(planBtn.getAttribute('aria-label'), '4/4 步。展开计划');
+  assert.equal(planBtn.getAttribute('title'), '审阅标题栏');
+  assert.equal(planHideBtn.getAttribute('aria-label'), '2/5 步 · 1 项失败。隐藏计划');
+  assert.equal(convRow.getAttribute('aria-label'), '对话：Local ChatGPT Integration Control');
+  assert.equal(toolToggle.getAttribute('aria-label'), '禁用 github 的 search_web 工具');
+  assert.equal(tabBtn.getAttribute('aria-label'), '终端标签页，运行中');
+  assert.equal(sideQBtn.getAttribute('aria-label'), '编辑顺便提问标题：Why did build fail?');
+  assert.equal(editChatBtn.getAttribute('aria-label'), '在对话中编辑 Daily Sync');
+  assert.equal(nameInput.getAttribute('placeholder'), '输入工作区名称…');
+
+  // 校验高风险容器保持原文不被汉化
+  for (const item of protectedNodes) {
+    assert.equal(item.tn.nodeValue, item.text, `高风险容器 [data-testid="${item.testId}"] 不应被汉化`);
+  }
+
+  // 校验卸载后 100% 完整还原
+  page.evaluate(REMOVE_EXPRESSION);
+  assert.equal(tOpenNew.nodeValue, 'Opens the New Conversation screen for this project');
+  assert.equal(tStepsMixed.nodeValue, '3/5 steps · 1 failed · 1 skipped');
+  assert.equal(planBtn.getAttribute('aria-label'), '4/4 steps. Show plan');
+  assert.equal(planBtn.getAttribute('title'), 'Review header');
+  assert.equal(convRow.getAttribute('aria-label'), 'Conversation: Local ChatGPT Integration Control');
+  assert.equal(nameInput.getAttribute('placeholder'), 'Enter Workspace name...');
+});
