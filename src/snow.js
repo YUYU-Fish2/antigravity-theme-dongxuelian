@@ -5,9 +5,12 @@
 
 /**
  * 创建冬雪莲浅色模式微雪与输入框暖纸雪脊/水彩霜息控制器（默认模式 A：窗外初雪）。
- * 支持真实 Antigravity 2.38.0 React 重渲染自动重挂、浅/深色自动启停、失焦/隐藏 0% CPU 休眠、
- * `prefers-reduced-motion` 静帧降级与独立零残留卸载。
+ * 支持前景画布右侧局部裁剪、舞台 DPR 1.5 封顶、隐藏态 3s GPU 表面自动释放、
+ * 物理雪脊离屏底图缓存（静止 0 重绘）、静谧 28–30fps 智能降帧、`setTransform` 零 `save/restore` 批绘、
+ * `IntersectionObserver` 视口遮挡休眠、React 重渲染自动重挂与彻底零残留卸载。
  * @param {object} [options]
+ * @param {boolean} [options.assumeFocused]
+ * @param {number} [options.hiddenReleaseMs]
  * @returns {{ sync: (params?: { stageEl?: Element|null }) => void, isHealthy: () => boolean, isRunning: () => boolean, destroy: () => void }}
  */
 export function createSnowController(options = {}) {
@@ -16,6 +19,10 @@ export function createSnowController(options = {}) {
   const PAD = 18;
   const BASE = 128;
   const RIDGE_HEIGHT = 156;
+  const HIDDEN_RELEASE_MS =
+    typeof options.hiddenReleaseMs === 'number' && options.hiddenReleaseMs >= 0
+      ? options.hiddenReleaseMs
+      : 3000;
   const COLORS = {
     inkDeep: '61,86,135',
     irisPencil: '93,118,171',
@@ -337,15 +344,45 @@ export function createSnowController(options = {}) {
     return atlas;
   }
 
-  function drawSprite(ctx, image, x, y, size, angle, scaleX, alpha) {
+  function releaseAtlas() {
+    if (!atlas) return;
+    for (let i = 0; i < atlas.length; i++) {
+      const group = atlas[i];
+      for (let j = 0; j < group.length; j++) {
+        if (group[j]) {
+          group[j].width = 0;
+          group[j].height = 0;
+        }
+      }
+    }
+    atlas = null;
+  }
+
+  function drawSpriteFast(ctx, dprX, dprY, image, x, y, size, angle, scaleX, alpha) {
     if (!ctx || !image || alpha < 0.004) return;
-    ctx.save();
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const half = size * 0.5;
     ctx.globalAlpha = clamp(alpha);
-    ctx.translate(x, y);
-    ctx.rotate(angle);
-    ctx.scale(scaleX, 1);
-    ctx.drawImage(image, -size / 2, -size / 2, size, size);
-    ctx.restore();
+    if (typeof ctx.setTransform === 'function') {
+      ctx.setTransform(cos * scaleX * dprX, sin * scaleX * dprY, -sin * dprX, cos * dprY, x * dprX, y * dprY);
+      ctx.drawImage(image, -half, -half, size, size);
+    } else {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(angle);
+      ctx.scale(scaleX, 1);
+      ctx.drawImage(image, -half, -half, size, size);
+      ctx.restore();
+    }
+  }
+
+  function resetSurfaceTransform(target) {
+    if (!target || !target.ctx) return;
+    target.ctx.globalAlpha = 1;
+    if (typeof target.ctx.setTransform === 'function') {
+      target.ctx.setTransform(target.sx || 1, 0, 0, target.sy || 1, 0, 0);
+    }
   }
 
   function resizeSurface(target, width, height, dpr) {
@@ -360,19 +397,32 @@ export function createSnowController(options = {}) {
       target.canvas.style.width = `${w}px`;
       target.canvas.style.height = `${h}px`;
     }
+    if (w === 0 || h === 0) {
+      target.canvas.width = 0;
+      target.canvas.height = 0;
+      target.sx = 1;
+      target.sy = 1;
+      return true;
+    }
     target.canvas.width = Math.max(1, Math.round(w * dpr));
     target.canvas.height = Math.max(1, Math.round(h * dpr));
+    target.sx = target.canvas.width / w;
+    target.sy = target.canvas.height / h;
     if (typeof target.ctx.setTransform === 'function') {
-      target.ctx.setTransform(
-        target.canvas.width / (w || 1),
-        0,
-        0,
-        target.canvas.height / (h || 1),
-        0,
-        0,
-      );
+      target.ctx.setTransform(target.sx, 0, 0, target.sy, 0, 0);
     }
     return true;
+  }
+
+  function shrinkSurface(target) {
+    if (!target || !target.canvas) return;
+    target.canvas.width = 0;
+    target.canvas.height = 0;
+    target.w = -1;
+    target.h = -1;
+    target.dpr = 0;
+    target.sx = 1;
+    target.sy = 1;
   }
 
   function clearSurface(target) {
@@ -698,14 +748,6 @@ export function createSnowController(options = {}) {
   }
 
   const isLightTheme = () => Boolean(document.body && document.body.classList.contains('theme-light'));
-  const hasReducedMotion = () =>
-    Boolean(
-      typeof window === 'object' &&
-      window &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches,
-    );
-
   const isFocusedWindow = () => {
     if (typeof document === 'object' && document && typeof document.hasFocus === 'function') {
       try {
@@ -717,8 +759,20 @@ export function createSnowController(options = {}) {
     return true;
   };
 
+  let reducedMotionMq = null;
+  let cachedReducedMotion = false;
+  if (typeof window === 'object' && window && typeof window.matchMedia === 'function') {
+    try {
+      reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      cachedReducedMotion = Boolean(reducedMotionMq && reducedMotionMq.matches);
+    } catch {
+      reducedMotionMq = null;
+    }
+  }
+
   let dead = false;
   let windowFocused = typeof options.assumeFocused === 'boolean' ? options.assumeFocused : isFocusedWindow();
+  let stageIntersecting = true;
   let stageEl = null;
   let composerFrameEl = null;
   let composerCardEl = null;
@@ -727,8 +781,22 @@ export function createSnowController(options = {}) {
 
   let stageSurf = null;
   let foreSurf = null;
+  let foreOffsetX = 0;
   let ridgeSurf = null;
   let frostSurf = null;
+
+  let ridgeCacheCanvas = null;
+  let ridgeCacheCtx = null;
+  let ridgeCacheW = -1;
+  let ridgeCacheH = -1;
+  let ridgeCacheDpr = 0;
+  let ridgeBodyGrad = null;
+  let ridgeStrokeGrad = null;
+  let ridgeGradKey = '';
+  let ridgeDirty = true;
+  let ridgeSettled = true;
+  let ridgePresented = false;
+  let puffsHadActive = false;
 
   const pools = [[], [], []];
   const puffs = [];
@@ -743,11 +811,21 @@ export function createSnowController(options = {}) {
   let cardCorners = [[13, 13], [13, 13], [13, 13], [13, 13]];
   let frostScene = null;
   let frostDrawn = -1;
+  let frostInitialized = false;
   let melt = 1;
+  let cachedEditorLen = 0;
+  let cachedMeltTarget = 1;
   let lastTextLen = 0;
 
   let stageRect = { left: 0, top: 0, width: 0, height: 0 };
   let composerRect = { left: 0, top: 0, width: 0, height: 0 };
+  let rectsDirty = true;
+  let lastRectRefreshAt = -Infinity;
+  let staticFrameDirty = true;
+  const nowMs = () =>
+    typeof performance === 'object' && performance && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
   let clock = 0;
   let pendingResize = false;
   let frameId = null;
@@ -757,12 +835,14 @@ export function createSnowController(options = {}) {
   let lastRenderAt = -Infinity;
   let lastDeposit = -Infinity;
   let lastPuff = -Infinity;
+  let hiddenReleaseTimer = null;
   let brushDistance = 0;
-  let brushPoint = null;
-  const pointer = { active: false, x: 0, y: 0, vx: 0, vy: 0, stamp: 0 };
+  const brush = { active: false, x: 0, y: 0, id: -1, stamp: 0 };
+  const pointer = { active: false, x: 0, y: 0, vx: 0, vy: 0, stamp: 0, motionUntil: 0 };
   const wake = { x: 0, y: 0, speed: 0, life: 0 };
 
   let resizeObserver = null;
+  let intersectionObserver = null;
   const globalListeners = [];
 
   function addGlobalListener(target, type, handler, opts) {
@@ -794,6 +874,8 @@ export function createSnowController(options = {}) {
       w: -1,
       h: -1,
       dpr: 0,
+      sx: 1,
+      sy: 1,
     };
   }
 
@@ -803,13 +885,39 @@ export function createSnowController(options = {}) {
     return raw.trim().length;
   }
 
-  function textMeltTarget() {
-    return 1 - Math.min(1, readEditorTextLength() / 24) * 0.94;
+  function refreshEditorMetrics() {
+    cachedEditorLen = readEditorTextLength();
+    cachedMeltTarget = 1 - Math.min(1, cachedEditorLen / 24) * 0.94;
+    return cachedEditorLen;
   }
 
   function isStageBlocked(el) {
-    if (!el || typeof el.querySelector !== 'function') return false;
+    if (!el) return false;
+    if (
+      document.body &&
+      (document.body.getAttribute('data-has-browser-hole') === 'true' ||
+        document.body.getAttribute('data-has-drawer-browser-hole') === 'true') &&
+      typeof el.getAttribute === 'function' &&
+      el.getAttribute('data-browser-hole') === 'true'
+    ) {
+      return true;
+    }
+    if (typeof el.getAttribute === 'function' && el.getAttribute('data-browser-hole') === 'true') {
+      return true;
+    }
+    if (typeof el.querySelector !== 'function') return false;
     return Boolean(el.querySelector('[data-browser-hole="true"]'));
+  }
+
+  function isExcludedComposer(candidate) {
+    if (!candidate) return true;
+    if (typeof candidate.closest !== 'function') return false;
+    return Boolean(
+      candidate.closest('[role="dialog"]') ||
+        candidate.closest('[aria-modal="true"]') ||
+        candidate.closest('[data-testid="aux-pane-floating-composer-host"]') ||
+        candidate.closest('[data-side-panel-focus-scope="true"]'),
+    );
   }
 
   function findComposerElements(stage) {
@@ -819,11 +927,7 @@ export function createSnowController(options = {}) {
     }
     if (!frame && typeof document.getElementById === 'function') {
       const candidate = document.getElementById('antigravity.agentSidePanelInputBox');
-      if (
-        candidate &&
-        (!candidate.closest ||
-          (!candidate.closest('[role="dialog"]') && !candidate.closest('[aria-modal="true"]')))
-      ) {
+      if (candidate && !isExcludedComposer(candidate)) {
         frame = candidate;
       }
     }
@@ -848,18 +952,27 @@ export function createSnowController(options = {}) {
       editorRemoveListener = null;
     }
     editorEl = null;
+    cachedEditorLen = 0;
+    cachedMeltTarget = 1;
+    lastTextLen = 0;
   }
 
   function attachEditor(nextEditor) {
     if (editorEl === nextEditor) return;
     detachEditor();
     editorEl = nextEditor;
-    lastTextLen = readEditorTextLength();
-    if (!editorEl || typeof editorEl.addEventListener !== 'function') return;
+    lastTextLen = refreshEditorMetrics();
+    const boundEditor = nextEditor;
+    if (!boundEditor || typeof boundEditor.addEventListener !== 'function') return;
     const onInput = () => {
-      if (dead || !isActive()) return;
-      const len = readEditorTextLength();
-      if (len > lastTextLen && ridgeWidth > 28) {
+      if (dead) return;
+      const len = refreshEditorMetrics();
+      if (!isActive()) {
+        lastTextLen = len;
+        staticFrameDirty = true;
+        return;
+      }
+      if (!cachedReducedMotion && len > lastTextLen && ridgeWidth > 28) {
         const cx = ridgeWidth * random(0.18, 0.82);
         const first = Math.max(1, Math.ceil((cx - 32) / ridgeStep));
         const last = Math.min(heights.length - 2, Math.floor((cx + 32) / ridgeStep));
@@ -867,24 +980,83 @@ export function createSnowController(options = {}) {
           const d = i * ridgeStep - cx;
           heights[i] *= 1 - 0.14 * Math.exp((-d * d) / 260);
         }
+        ridgeDirty = true;
+        ridgeSettled = false;
         emitPuff(6, cx, random(-22, 22), 22);
       }
       lastTextLen = len;
-      if (hasReducedMotion()) {
-        melt = textMeltTarget();
-        drawFrost();
+      if (cachedReducedMotion) {
+        if (Math.abs(melt - cachedMeltTarget) > 0.002) {
+          melt = cachedMeltTarget;
+          drawFrost();
+        }
       } else {
         schedule();
       }
     };
-    editorEl.addEventListener('input', onInput);
+    boundEditor.addEventListener('input', onInput);
+    boundEditor.addEventListener('compositionend', onInput);
     editorRemoveListener = () => {
       try {
-        editorEl.removeEventListener('input', onInput);
+        boundEditor.removeEventListener('input', onInput);
+        boundEditor.removeEventListener('compositionend', onInput);
       } catch {
         // 忽略解绑异常
       }
     };
+  }
+
+  function clearHiddenReleaseTimer() {
+    if (hiddenReleaseTimer !== null) {
+      clearTimeout(hiddenReleaseTimer);
+      hiddenReleaseTimer = null;
+    }
+  }
+
+  function dropIdleRidgeCache() {
+    if (ridgeCacheCanvas) {
+      ridgeCacheCanvas.width = 0;
+      ridgeCacheCanvas.height = 0;
+      ridgeCacheCanvas = null;
+      ridgeCacheCtx = null;
+    }
+    ridgeCacheW = -1;
+    ridgeCacheH = -1;
+    ridgeCacheDpr = 0;
+    ridgeBodyGrad = null;
+    ridgeStrokeGrad = null;
+    ridgeGradKey = '';
+  }
+
+  function releaseRidgeCache() {
+    dropIdleRidgeCache();
+    ridgeDirty = true;
+    ridgePresented = false;
+  }
+
+  function shrinkBackingOnly(surf) {
+    if (!surf || !surf.canvas) return;
+    surf.canvas.width = 0;
+    surf.canvas.height = 0;
+    // 保留 surf.w / surf.h 以便恢复可见后粒子按旧逻辑尺寸重映射，仅归零 dpr 强制重建后备像素
+    surf.dpr = 0;
+    surf.sx = 1;
+    surf.sy = 1;
+  }
+
+  function releaseBackingStores() {
+    hiddenReleaseTimer = null;
+    if (!dead && !document.hidden) return;
+    shrinkBackingOnly(stageSurf);
+    shrinkBackingOnly(foreSurf);
+    shrinkBackingOnly(ridgeSurf);
+    shrinkBackingOnly(frostSurf);
+    releaseRidgeCache();
+    releaseAtlas();
+    frostScene = null;
+    frostDrawn = -1;
+    pendingResize = true;
+    staticFrameDirty = true;
   }
 
   function unmountStageCanvases() {
@@ -901,9 +1073,18 @@ export function createSnowController(options = {}) {
         // 忽略取消观察异常
       }
     }
+    if (intersectionObserver && stageEl) {
+      try {
+        intersectionObserver.unobserve(stageEl);
+      } catch {
+        // 忽略取消观察异常
+      }
+    }
     stageSurf = null;
     foreSurf = null;
+    foreOffsetX = 0;
     stageEl = null;
+    stageIntersecting = true;
   }
 
   function unmountComposerCanvases() {
@@ -930,12 +1111,14 @@ export function createSnowController(options = {}) {
       }
     }
     detachEditor();
+    releaseRidgeCache();
     ridgeSurf = null;
     frostSurf = null;
     composerFrameEl = null;
     composerCardEl = null;
     frostScene = null;
     frostDrawn = -1;
+    frostInitialized = false;
     ridgeWidth = 0;
   }
 
@@ -943,13 +1126,54 @@ export function createSnowController(options = {}) {
     if (resizeObserver || typeof ResizeObserver !== 'function') return resizeObserver;
     resizeObserver = new ResizeObserver(() => {
       pendingResize = true;
+      rectsDirty = true;
+      staticFrameDirty = true;
       schedule();
     });
     return resizeObserver;
   }
 
+  function ensureIntersectionObserver() {
+    if (intersectionObserver || typeof IntersectionObserver !== 'function') return intersectionObserver;
+    intersectionObserver = new IntersectionObserver(
+      (entries) => {
+        if (dead || !Array.isArray(entries) || entries.length === 0 || !stageEl) return;
+        let matched = null;
+        for (let i = entries.length - 1; i >= 0; i--) {
+          if (entries[i] && entries[i].target === stageEl) {
+            matched = entries[i];
+            break;
+          }
+        }
+        if (!matched) return;
+        const nextVis = Boolean(matched.isIntersecting);
+        if (nextVis === stageIntersecting) return;
+        stageIntersecting = nextVis;
+        if (!stageIntersecting) {
+          stopClock();
+          resetPointer();
+        } else if (isActive()) {
+          pendingResize = true;
+          rectsDirty = true;
+          staticFrameDirty = true;
+          schedule();
+        }
+      },
+      { threshold: 0 },
+    );
+    return intersectionObserver;
+  }
+
   function mountStage(nextStage) {
-    if (stageEl === nextStage && stageSurf && stageSurf.canvas.isConnected && foreSurf && foreSurf.canvas.isConnected) {
+    if (
+      stageEl === nextStage &&
+      stageSurf &&
+      stageSurf.canvas.isConnected &&
+      stageSurf.canvas.parentElement === nextStage &&
+      foreSurf &&
+      foreSurf.canvas.isConnected &&
+      foreSurf.canvas.parentElement === nextStage
+    ) {
       return;
     }
     unmountStageCanvases();
@@ -965,17 +1189,24 @@ export function createSnowController(options = {}) {
     foreSurf = makeSurface(foreCanvas);
     const ro = ensureResizeObserver();
     if (ro) ro.observe(nextStage);
+    const io = ensureIntersectionObserver();
+    if (io) io.observe(nextStage);
     pendingResize = true;
+    rectsDirty = true;
+    staticFrameDirty = true;
   }
 
   function mountComposer(nextFrame, nextCard, nextEditor) {
+    const resolvedCard = nextCard || nextFrame;
     const intact =
       composerFrameEl === nextFrame &&
-      composerCardEl === nextCard &&
+      composerCardEl === resolvedCard &&
       ridgeSurf &&
       ridgeSurf.canvas.isConnected &&
+      ridgeSurf.canvas.parentElement === nextFrame &&
       frostSurf &&
-      frostSurf.canvas.isConnected;
+      frostSurf.canvas.isConnected &&
+      frostSurf.canvas.parentElement === resolvedCard;
     if (intact) {
       attachEditor(nextEditor);
       return;
@@ -983,7 +1214,7 @@ export function createSnowController(options = {}) {
     unmountComposerCanvases();
     if (!nextFrame) return;
     composerFrameEl = nextFrame;
-    composerCardEl = nextCard || nextFrame;
+    composerCardEl = resolvedCard;
     const stale = nextFrame.querySelectorAll('canvas[data-dxl-snow="composer"], canvas[data-dxl-snow="frost"]');
     for (let i = 0; i < stale.length; i++) stale[i].remove();
     const ridgeCanvas = createTaggedCanvas('composer');
@@ -1010,6 +1241,8 @@ export function createSnowController(options = {}) {
     }
     attachEditor(nextEditor);
     pendingResize = true;
+    rectsDirty = true;
+    staticFrameDirty = true;
   }
 
   function syncPools(oldW, oldH) {
@@ -1042,6 +1275,7 @@ export function createSnowController(options = {}) {
     targets = new Float32Array(intervals + 1);
     corners = new Float32Array(intervals + 1);
     const cap = 14.5;
+    let deformed = false;
 
     for (let i = 0; i <= intervals; i++) {
       const x = i * ridgeStep;
@@ -1068,6 +1302,7 @@ export function createSnowController(options = {}) {
         offset = mix(oldH[low] - oldTarget[low], oldH[high] - oldTarget[high], idx - low);
       }
       heights[i] = targets[i] > 0 ? clamp(targets[i] + offset, 0, cap + 3) : 0;
+      if (Math.abs(heights[i] - targets[i]) > 0.04) deformed = true;
     }
 
     peaks = [];
@@ -1095,22 +1330,58 @@ export function createSnowController(options = {}) {
           v: 0.16 + grainRng() * 0.72,
           r: 0.55 + grainRng() * 1.15,
           light: grainRng() < 0.68,
-          alpha: 0.14 + grainRng() * 0.30,
         });
       }
     }
+    ridgeDirty = true;
+    ridgeSettled = !deformed;
+    ridgePresented = false;
+    ridgeGradKey = '';
+  }
+
+  function refreshRectsIfNeeded(forceOrNow) {
+    const curNow = typeof forceOrNow === 'number' ? forceOrNow : nowMs();
+    if (!rectsDirty && curNow - lastRectRefreshAt < 350) return;
+    rectsDirty = false;
+    lastRectRefreshAt = curNow;
+    if (stageEl) stageRect = getSafeRect(stageEl);
+    if (composerFrameEl) composerRect = getSafeRect(composerFrameEl);
   }
 
   function readLayout() {
+    if (document.hidden) {
+      pendingResize = true;
+      return;
+    }
     pendingResize = false;
-    const dpr = Math.min(2, (typeof window === 'object' && window && window.devicePixelRatio) || 1);
+    rectsDirty = false;
+    lastRectRefreshAt = nowMs();
+    const rawDpr = (typeof window === 'object' && window && window.devicePixelRatio) || 1;
+    const stageDpr = Math.min(1.5, rawDpr);
+    const uiDpr = Math.min(2, rawDpr);
+    let anyChanged = false;
+
     if (stageEl && stageSurf && foreSurf) {
       const oldW = stageSurf.w;
       const oldH = stageSurf.h;
       stageRect = getSafeRect(stageEl);
-      const changed = resizeSurface(stageSurf, stageRect.width, stageRect.height, dpr);
-      resizeSurface(foreSurf, stageRect.width, stageRect.height, dpr);
-      if (changed) syncPools(oldW, oldH);
+      const w = Math.max(0, Math.round(stageRect.width));
+      const h = Math.max(0, Math.round(stageRect.height));
+      const changed = resizeSurface(stageSurf, w, h, stageDpr);
+      const nextOffset = w < 680 ? w : Math.max(0, Math.floor(w * 0.46) - 24);
+      const nextForeW = Math.max(0, w - nextOffset);
+      if (foreOffsetX !== nextOffset) {
+        foreOffsetX = nextOffset;
+        anyChanged = true;
+      }
+      if (foreSurf.canvas.style) {
+        foreSurf.canvas.style.left = `${foreOffsetX}px`;
+      }
+      const foreChanged = resizeSurface(foreSurf, nextForeW, h, stageDpr);
+      if (changed || foreChanged) {
+        anyChanged = true;
+        syncPools(oldW, oldH);
+      }
     }
     if (composerFrameEl && ridgeSurf && frostSurf) {
       const oldW = ridgeWidth;
@@ -1121,31 +1392,54 @@ export function createSnowController(options = {}) {
       const frameStyle = getSafeStyle(composerFrameEl);
       const rawRad = (frameStyle && frameStyle.borderTopLeftRadius ? String(frameStyle.borderTopLeftRadius) : '17px').split(/\s+/)[0];
       ridgeRadius = Math.min(ridgeWidth / 2, radiusValue(rawRad, ridgeWidth));
-      resizeSurface(ridgeSurf, ridgeWidth + PAD * 2, RIDGE_HEIGHT, dpr);
-      if (oldW !== ridgeWidth || oldR !== ridgeRadius) {
+      const ridgeResized = resizeSurface(ridgeSurf, ridgeWidth + PAD * 2, RIDGE_HEIGHT, uiDpr);
+      const shapeChanged = oldW !== ridgeWidth || oldR !== ridgeRadius;
+      if (shapeChanged || heights.length <= 1) {
+        anyChanged = true;
         buildRidge(oldW > 0);
-        const ratio = oldW > 0 ? ridgeWidth / oldW : 1;
-        for (let i = 0; i < puffs.length; i++) puffs[i].x *= ratio;
+        if (oldW > 0 && oldW !== ridgeWidth) {
+          const ratio = ridgeWidth / oldW;
+          for (let i = 0; i < puffs.length; i++) puffs[i].x *= ratio;
+        }
+      } else if (ridgeResized) {
+        // 后台同尺寸恢复时保留雪脊形变，仅标脏重绘
+        anyChanged = true;
+        ridgeDirty = true;
+        ridgePresented = false;
+        ridgeGradKey = '';
       }
       const nextCorners = cardRadii(getSafeStyle(composerCardEl || composerFrameEl), cardRect.width, cardRect.height);
       const changedCorners = String(nextCorners) !== String(cardCorners);
       cardCorners = nextCorners;
-      const frostChanged = resizeSurface(frostSurf, cardRect.width, cardRect.height, dpr);
+      const frostChanged = resizeSurface(frostSurf, cardRect.width, cardRect.height, uiDpr);
       if (frostChanged || changedCorners) {
+        anyChanged = true;
         frostScene = null;
         frostDrawn = -1;
       }
+    }
+    if (anyChanged) {
+      staticFrameDirty = true;
     }
   }
 
   function deposit(x, amount) {
     const first = Math.max(1, Math.ceil((x - 12) / ridgeStep));
     const last = Math.min(heights.length - 2, Math.floor((x + 12) / ridgeStep));
+    let changed = false;
     for (let i = first; i <= last; i++) {
       if (targets[i] <= 0) continue;
       const d = i * ridgeStep - x;
       const room = Math.max(0, targets[i] + 0.65 - heights[i]);
-      heights[i] += Math.min(room, amount * Math.exp((-d * d) / 50));
+      const add = Math.min(room, amount * Math.exp((-d * d) / 50));
+      if (add > 0.01) {
+        heights[i] += add;
+        changed = true;
+      }
+    }
+    if (changed) {
+      ridgeDirty = true;
+      ridgeSettled = false;
     }
   }
 
@@ -1179,11 +1473,15 @@ export function createSnowController(options = {}) {
         );
       }
     }
+    if (removed > 0.01) {
+      ridgeDirty = true;
+      ridgeSettled = false;
+    }
     return removed * ridgeStep;
   }
 
   function emitPuff(count, x, drift, spread) {
-    if (!ridgeWidth || hasReducedMotion()) return;
+    if (!ridgeWidth || cachedReducedMotion) return;
     if (puffs.length + count > 260) puffs.splice(0, puffs.length + count - 260);
     for (let i = 0; i < count; i++) {
       const origin = clamp(x + random(-spread, spread) + random(-4, 4), 0, ridgeWidth);
@@ -1205,22 +1503,29 @@ export function createSnowController(options = {}) {
         form: Math.floor(random(0, crystalPuff ? 4 : 2)),
       });
     }
+    puffsHadActive = true;
   }
 
-  function updateStage(dt) {
+  function updateStage(dt, ts) {
     if (!stageSurf || stageSurf.w <= 0 || stageSurf.h <= 0) return;
     const W = stageSurf.w;
     const H = stageSurf.h;
     const damping = Math.pow(0.94, dt * 60);
-    const hasPointer = pointer.active;
-    const hasWake = wake.life > 0;
-    const offsetX = composerRect.left - stageRect.left;
-    const ridgeY = composerRect.top - stageRect.top;
     pointer.vx *= damping;
     pointer.vy *= damping;
+    const pointerVelSq = pointer.vx * pointer.vx + pointer.vy * pointer.vy;
+    const hasPointer = pointer.active && ts < pointer.motionUntil;
+    if (!hasPointer) {
+      pointer.vx = 0;
+      pointer.vy = 0;
+    }
+    const hasWake = wake.life > 0.01;
+    const offsetX = composerRect.left - stageRect.left;
+    const ridgeY = composerRect.top - stageRect.top;
 
     for (let layer = 0; layer < pools.length; layer++) {
       const pool = pools[layer];
+      const windScale = 0.70 + 0.28 * layer;
       for (let idx = 0; idx < pool.length; idx++) {
         const f = pool[idx];
         const oldY = f.y;
@@ -1233,10 +1538,11 @@ export function createSnowController(options = {}) {
         if (hasPointer) {
           const dx = f.x - pointer.x;
           const dy = f.y - pointer.y;
-          const dist = Math.hypot(dx, dy);
-          if (dist < 110 && dist > 0.01) {
+          const distSq = dx * dx + dy * dy;
+          if (distSq < 12100 && distSq > 0.0001) {
+            const dist = Math.sqrt(distSq);
             const strength = 1 - smoothstep(0, 110, dist);
-            const vel = Math.hypot(pointer.vx, pointer.vy);
+            const vel = Math.sqrt(pointerVelSq);
             const push = strength * Math.min(420, vel * 0.67);
             const swirl = strength * clamp((pointer.vx * dy - pointer.vy * dx) / dist, -400, 400) * 0.36;
             f.sx += ((dx * push - dy * swirl) / dist + pointer.vx * strength * 0.12) * dt;
@@ -1246,19 +1552,20 @@ export function createSnowController(options = {}) {
         if (hasWake) {
           const dx = f.x - wake.x;
           const dy = f.y - wake.y;
-          const dist = Math.hypot(dx, dy);
-          if (dist < 114) {
+          const distSq = dx * dx + dy * dy;
+          if (distSq < 12996) {
+            const dist = Math.sqrt(distSq);
             const force = (1 - smoothstep(0, 114, dist)) * wake.life;
             f.sx += wake.speed * force * dt;
             f.sy -= 120 * force * dt;
           }
         }
-        f.x += (wind * (0.70 + 0.28 * layer) + f.sx) * dt;
+        f.x += (wind * windScale + f.sx) * dt;
         f.y += (f.vy + f.sy) * dt;
         f.angle += f.spin * dt;
         f.tumble += f.tumbleRate * dt;
 
-        if (layer === 0 && ridgeWidth > 28 && clock - lastDeposit > 0.40) {
+        if (layer === 0 && ridgeWidth > 28 && !ridgeSettled && clock - lastDeposit > 0.45) {
           const lx = f.x - offsetX;
           if (lx > 24 && lx < ridgeWidth - 24) {
             const i = clamp(Math.round(lx / ridgeStep), 0, heights.length - 1);
@@ -1290,12 +1597,12 @@ export function createSnowController(options = {}) {
         }
       }
     }
-    wake.life = Math.max(0, wake.life - dt * 2.5);
   }
 
   function updateRidge(dt) {
-    if (ridgeWidth > 0) {
+    if (ridgeWidth > 0 && !ridgeSettled) {
       const end = heights.length - 1;
+      let maxDelta = 0;
       for (let round = 0; round < 3; round++) {
         const dir = round === 1 ? -1 : 1;
         for (let j = 0; j < end; j++) {
@@ -1305,36 +1612,60 @@ export function createSnowController(options = {}) {
           const amount = (diff - Math.sign(diff) * 1.15) * 0.35;
           heights[i] -= amount;
           heights[i + 1] += amount;
+          const absA = Math.abs(amount);
+          if (absA > maxDelta) maxDelta = absA;
         }
         heights[0] = 0;
         heights[end] = 0;
       }
+      let maxDev = 0;
       for (let i = 1; i < end; i++) {
         const diff = targets[i] - heights[i];
-        if (diff > 0) heights[i] += Math.min(diff, 0.15 * dt);
-        else if (diff < 0) heights[i] -= Math.min(-diff, 0.23 * dt);
+        if (diff > 0) {
+          const stepH = Math.min(diff, 0.15 * dt);
+          heights[i] += stepH;
+          if (stepH > maxDelta) maxDelta = stepH;
+        } else if (diff < 0) {
+          const stepH = Math.min(-diff, 0.23 * dt);
+          heights[i] -= stepH;
+          if (stepH > maxDelta) maxDelta = stepH;
+        }
+        const dev = Math.abs(targets[i] - heights[i]);
+        if (dev > maxDev) maxDev = dev;
+      }
+      if (maxDev <= 0.04) {
+        for (let i = 1; i < end; i++) heights[i] = targets[i];
+        ridgeSettled = true;
+        ridgeDirty = true;
+      } else if (maxDelta > 0.001) {
+        ridgeDirty = true;
       }
     }
 
-    const drag = Math.pow(0.95, dt * 60);
-    let alive = 0;
-    for (let i = 0; i < puffs.length; i++) {
-      const p = puffs[i];
-      p.age += dt;
-      if (p.age >= p.life) continue;
-      p.vx *= drag;
-      p.vy = p.vy * drag + 62 * dt;
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.angle += p.spin * dt;
-      puffs[alive++] = p;
+    if (puffs.length > 0) {
+      const drag = Math.pow(0.95, dt * 60);
+      let alive = 0;
+      for (let i = 0; i < puffs.length; i++) {
+        const p = puffs[i];
+        p.age += dt;
+        if (p.age >= p.life) continue;
+        p.vx *= drag;
+        p.vy = p.vy * drag + 62 * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.angle += p.spin * dt;
+        puffs[alive++] = p;
+      }
+      puffs.length = alive;
     }
-    puffs.length = alive;
   }
 
   function updateFrost(dt) {
-    const goal = textMeltTarget();
-    const diff = goal - melt;
+    const diff = cachedMeltTarget - melt;
+    if (Math.abs(diff) <= 0.0005) {
+      melt = cachedMeltTarget;
+      return;
+    }
     const rate = diff < 0 ? 3.4 : 1.1;
     melt += Math.sign(diff) * Math.min(Math.abs(diff), rate * dt);
   }
@@ -1348,9 +1679,15 @@ export function createSnowController(options = {}) {
     if (!sprites) return;
     const W = stageSurf.w;
     const H = stageSurf.h;
+    const hasFore = foreSurf.w > 0 && foreSurf.h > 0;
+    const sDprX = stageSurf.sx;
+    const sDprY = stageSurf.sy;
+    const fDprX = foreSurf.sx;
+    const fDprY = foreSurf.sy;
 
     for (let layer = 0; layer < pools.length; layer++) {
       const pool = pools[layer];
+      const spriteGroup = sprites[layer];
       for (let i = 0; i < pool.length; i++) {
         const f = pool[i];
         const u = f.x / W;
@@ -1361,19 +1698,35 @@ export function createSnowController(options = {}) {
         const faceSoft = layer === 0 ? 1 : 0.24 + 0.76 * smoothstep(0.45, 1.38, faceDist);
         const alpha = f.alpha * vertical * weight * faceSoft;
         if (alpha < 0.004) continue;
-        const image = sprites[layer][f.form];
+        const image = spriteGroup[f.form];
         const tumble = layer === 1 ? 0.74 + 0.26 * Math.cos(f.tumble) : 1;
         const extent = f.size * Math.SQRT1_2 + 1;
         const entry = (layer === 2 ? W * 0.46 : W * 0.50) + extent;
-        const front = smoothstep(entry, entry + Math.max(18, W * 0.065), f.x);
-        if (layer === 2 || f.cross) {
-          drawSprite(foreSurf.ctx, image, f.x, f.y, f.size, f.angle, tumble, alpha * front);
+        const front = hasFore ? smoothstep(entry, entry + Math.max(18, W * 0.065), f.x) : 0;
+        if (hasFore && (layer === 2 || f.cross)) {
+          const fx = f.x - foreOffsetX;
+          if (fx + extent > 0 && fx - extent < foreSurf.w) {
+            drawSpriteFast(foreSurf.ctx, fDprX, fDprY, image, fx, f.y, f.size, f.angle, tumble, alpha * front);
+          }
         }
         if (layer < 2) {
-          drawSprite(stageSurf.ctx, image, f.x, f.y, f.size, f.angle, tumble, alpha * (f.cross ? 1 - front : 1));
+          drawSpriteFast(
+            stageSurf.ctx,
+            sDprX,
+            sDprY,
+            image,
+            f.x,
+            f.y,
+            f.size,
+            f.angle,
+            tumble,
+            alpha * (f.cross ? 1 - front : 1),
+          );
         }
       }
     }
+    resetSurfaceTransform(stageSurf);
+    resetSurfaceTransform(foreSurf);
   }
 
   function topPath(ctx, offset, closed) {
@@ -1390,11 +1743,51 @@ export function createSnowController(options = {}) {
     }
   }
 
-  function drawRidge() {
-    if (!ridgeSurf || !ridgeSurf.ctx) return;
-    clearSurface(ridgeSurf);
+  function ensureRidgeCache() {
+    if (!ridgeSurf || ridgeSurf.w <= 0 || ridgeSurf.h <= 0) return false;
+    let allocated = false;
+    if (!ridgeCacheCanvas) {
+      ridgeCacheCanvas = document.createElement('canvas');
+      ridgeCacheCtx = safeGetContext(ridgeCacheCanvas);
+      allocated = true;
+    }
+    if (!ridgeCacheCtx) return false;
+    if (allocated || ridgeCacheW !== ridgeSurf.w || ridgeCacheH !== ridgeSurf.h || ridgeCacheDpr !== ridgeSurf.dpr) {
+      ridgeCacheW = ridgeSurf.w;
+      ridgeCacheH = ridgeSurf.h;
+      ridgeCacheDpr = ridgeSurf.dpr;
+      ridgeCacheCanvas.width = ridgeSurf.canvas.width;
+      ridgeCacheCanvas.height = ridgeSurf.canvas.height;
+      if (typeof ridgeCacheCtx.setTransform === 'function') {
+        ridgeCacheCtx.setTransform(ridgeSurf.sx, 0, 0, ridgeSurf.sy, 0, 0);
+      }
+      ridgeGradKey = '';
+      // 新分配或重置尺寸的离屏缓冲为空画布，必须标脏以防把透明空画布直接盖到可见雪脊上
+      ridgeDirty = true;
+    }
+    return true;
+  }
+
+  function drawRidgeGrainsBatch(ctx, maxIdx, matchLight, fillStyle) {
+    ctx.fillStyle = fillStyle;
+    ctx.beginPath();
+    for (let gi = 0; gi < ridgeGrains.length; gi++) {
+      const g = ridgeGrains[gi];
+      if (g.light !== matchLight) continue;
+      const j = clamp(Math.round(g.u * maxIdx), 0, maxIdx);
+      const hr = heights[j];
+      if (hr < 1.8) continue;
+      const gx = PAD + j * ridgeStep;
+      const gy = BASE + corners[j] - hr * (1 - g.v);
+      ctx.moveTo(gx + g.r, gy);
+      ctx.arc(gx, gy, g.r, 0, TAU);
+    }
+    ctx.fill();
+  }
+
+  function paintRidgeStatic(ctx, w, h) {
+    ctx.clearRect(0, 0, w, h);
     if (ridgeWidth <= 0) return;
-    const ctx = ridgeSurf.ctx;
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
 
@@ -1402,79 +1795,147 @@ export function createSnowController(options = {}) {
     for (let i = 0; i < heights.length; i++) {
       peak = Math.max(peak, heights[i] - corners[i]);
     }
-    if (peak > 0.025) {
-      ctx.save();
-      ctx.shadowColor = 'rgba(72,96,146,0.18)';
-      ctx.shadowBlur = 5.5;
-      ctx.shadowOffsetY = 2.0;
-      topPath(ctx, 0.5, true);
-      ctx.fillStyle = 'rgba(218,229,246,0.42)';
-      ctx.fill();
-      ctx.restore();
+    if (peak <= 0.025) return;
 
-      const body = ctx.createLinearGradient(0, BASE - peak, 0, BASE + 1.0);
-      body.addColorStop(0, 'rgba(255,253,249,0.99)');
-      body.addColorStop(0.46, 'rgba(247,250,255,0.98)');
-      body.addColorStop(0.82, 'rgba(220,231,246,0.96)');
-      body.addColorStop(1, 'rgba(198,214,238,0.90)');
-      topPath(ctx, 0, true);
-      ctx.fillStyle = body;
-      ctx.fill();
+    const gradKey = `${Math.round(ridgeWidth)}:${Math.round(peak * 10)}`;
+    if (gradKey !== ridgeGradKey || !ridgeBodyGrad || !ridgeStrokeGrad) {
+      ridgeGradKey = gradKey;
+      ridgeBodyGrad = ctx.createLinearGradient(0, BASE - peak, 0, BASE + 1.0);
+      ridgeBodyGrad.addColorStop(0, 'rgba(255,253,249,0.99)');
+      ridgeBodyGrad.addColorStop(0.46, 'rgba(247,250,255,0.98)');
+      ridgeBodyGrad.addColorStop(0.82, 'rgba(220,231,246,0.96)');
+      ridgeBodyGrad.addColorStop(1, 'rgba(198,214,238,0.90)');
 
-      ctx.save();
-      ctx.clip();
-      for (let gi = 0; gi < ridgeGrains.length; gi++) {
-        const g = ridgeGrains[gi];
-        const j = clamp(Math.round(g.u * (heights.length - 1)), 0, heights.length - 1);
-        const h = heights[j];
-        if (h < 1.8) continue;
-        const gx = PAD + j * ridgeStep;
-        const gy = BASE + corners[j] - h * (1 - g.v);
-        ctx.fillStyle = g.light
-          ? rgba(COLORS.gouacheWhite, g.alpha * 1.45)
-          : rgba(COLORS.periwinkleMid, g.alpha * 0.55);
-        dot(ctx, gx, gy, g.r);
-      }
-      topPath(ctx, 1.4, false);
-      ctx.strokeStyle = rgba(COLORS.gouacheWhite, 0.96);
-      ctx.lineWidth = 2.0;
-      ctx.stroke();
-      ctx.restore();
-
-      ctx.lineWidth = 0.80;
-      for (let i = 0; i < peaks.length; i++) {
-        const j = peaks[i];
-        if (heights[j] < 1.8) continue;
-        const glow = 0.42 + 0.24 * Math.sin(clock * 0.85 + i * 1.73);
-        ctx.strokeStyle = rgba(COLORS.gouacheWhite, glow * 0.95);
-        const x = PAD + j * ridgeStep;
-        const y = BASE + corners[j] - heights[j] + 0.8;
-        line(ctx, x - 1.4, y, x + 1.4, y);
-        line(ctx, x, y - 1.4, x, y + 1.4);
-      }
-
-      const strokeGrad = ctx.createLinearGradient(PAD, 0, PAD + ridgeWidth, 0);
-      strokeGrad.addColorStop(0, 'rgba(93,118,171,0)');
-      strokeGrad.addColorStop(0.06, 'rgba(93,118,171,0.34)');
-      strokeGrad.addColorStop(0.94, 'rgba(93,118,171,0.34)');
-      strokeGrad.addColorStop(1, 'rgba(93,118,171,0)');
-      ctx.strokeStyle = strokeGrad;
-      ctx.lineWidth = 0.85;
-      topPath(ctx, 0, false);
-      ctx.stroke();
+      ridgeStrokeGrad = ctx.createLinearGradient(PAD, 0, PAD + ridgeWidth, 0);
+      ridgeStrokeGrad.addColorStop(0, 'rgba(93,118,171,0)');
+      ridgeStrokeGrad.addColorStop(0.06, 'rgba(93,118,171,0.34)');
+      ridgeStrokeGrad.addColorStop(0.94, 'rgba(93,118,171,0.34)');
+      ridgeStrokeGrad.addColorStop(1, 'rgba(93,118,171,0)');
     }
 
-    const sprites = getAtlas();
-    if (!sprites) return;
-    for (let i = 0; i < puffs.length; i++) {
-      const p = puffs[i];
-      const elapsed = p.age / p.life;
-      const alpha = p.alpha * (1 - smoothstep(0.14, 1, elapsed));
-      if (p.crystal) {
-        drawSprite(ctx, sprites[1][p.form], PAD + p.x, p.y, p.size * (0.95 + elapsed * 0.15), p.angle, 1, alpha * 0.92);
-      } else {
-        drawSprite(ctx, sprites[3][p.form % 2], PAD + p.x, p.y, p.size * (1.15 + elapsed * 0.55), p.angle, 1, alpha * 0.95);
+    ctx.save();
+    ctx.shadowColor = 'rgba(72,96,146,0.18)';
+    ctx.shadowBlur = 5.5;
+    ctx.shadowOffsetY = 2.0;
+    topPath(ctx, 0.5, true);
+    ctx.fillStyle = 'rgba(218,229,246,0.42)';
+    ctx.fill();
+    ctx.restore();
+
+    topPath(ctx, 0, true);
+    ctx.fillStyle = ridgeBodyGrad;
+    ctx.fill();
+
+    ctx.save();
+    ctx.clip();
+    // 2 批次合并绘制全部粉雪颗粒，取代 200 次独立 arc+fill
+    const maxIdx = heights.length - 1;
+    drawRidgeGrainsBatch(ctx, maxIdx, true, 'rgba(255,253,249,0.42)');
+    drawRidgeGrainsBatch(ctx, maxIdx, false, 'rgba(134,156,200,0.16)');
+
+    topPath(ctx, 1.4, false);
+    ctx.strokeStyle = rgba(COLORS.gouacheWhite, 0.96);
+    ctx.lineWidth = 2.0;
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.lineWidth = 0.80;
+    ctx.strokeStyle = rgba(COLORS.gouacheWhite, 0.58);
+    ctx.beginPath();
+    for (let i = 0; i < peaks.length; i++) {
+      const j = peaks[i];
+      if (heights[j] < 1.8) continue;
+      const x = PAD + j * ridgeStep;
+      const y = BASE + corners[j] - heights[j] + 0.8;
+      ctx.moveTo(x - 1.4, y);
+      ctx.lineTo(x + 1.4, y);
+      ctx.moveTo(x, y - 1.4);
+      ctx.lineTo(x, y + 1.4);
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = ridgeStrokeGrad;
+    ctx.lineWidth = 0.85;
+    topPath(ctx, 0, false);
+    ctx.stroke();
+  }
+
+  function drawRidge() {
+    if (!ridgeSurf || !ridgeSurf.ctx) return;
+    if (ridgeWidth <= 0) {
+      if (ridgePresented) {
+        clearSurface(ridgeSurf);
+        ridgePresented = false;
       }
+      return;
+    }
+    const hasPuffs = puffs.length > 0;
+    // 完全静止态：0 次 clearRect、0 次路径重算、0 次 shadowBlur
+    if (!ridgeDirty && !hasPuffs && !puffsHadActive && ridgePresented) {
+      return;
+    }
+
+    const ctx = ridgeSurf.ctx;
+    const needCache = hasPuffs || puffsHadActive;
+    if (needCache && ensureRidgeCache()) {
+      if (ridgeDirty) {
+        paintRidgeStatic(ridgeCacheCtx, ridgeCacheW, ridgeCacheH);
+        ridgeDirty = false;
+      }
+      clearSurface(ridgeSurf);
+      ctx.drawImage(ridgeCacheCanvas, 0, 0, ridgeSurf.w, ridgeSurf.h);
+    } else {
+      paintRidgeStatic(ctx, ridgeSurf.w, ridgeSurf.h);
+      ridgeDirty = false;
+      if (ridgeCacheCanvas) {
+        // 无扬雪粒子时已直接绘制至主画布，立即释放离屏副本避免双份 RGBA 缓冲常驻显存
+        dropIdleRidgeCache();
+      }
+    }
+    ridgePresented = true;
+
+    if (hasPuffs) {
+      const sprites = getAtlas();
+      if (sprites) {
+        const rDprX = ridgeSurf.sx;
+        const rDprY = ridgeSurf.sy;
+        for (let i = 0; i < puffs.length; i++) {
+          const p = puffs[i];
+          const elapsed = p.age / p.life;
+          const alpha = p.alpha * (1 - smoothstep(0.14, 1, elapsed));
+          if (p.crystal) {
+            drawSpriteFast(
+              ctx,
+              rDprX,
+              rDprY,
+              sprites[1][p.form],
+              PAD + p.x,
+              p.y,
+              p.size * (0.95 + elapsed * 0.15),
+              p.angle,
+              1,
+              alpha * 0.92,
+            );
+          } else {
+            drawSpriteFast(
+              ctx,
+              rDprX,
+              rDprY,
+              sprites[3][p.form % 2],
+              PAD + p.x,
+              p.y,
+              p.size * (1.15 + elapsed * 0.55),
+              p.angle,
+              1,
+              alpha * 0.95,
+            );
+          }
+        }
+        resetSurfaceTransform(ridgeSurf);
+      }
+      puffsHadActive = true;
+    } else {
+      puffsHadActive = false;
     }
   }
 
@@ -1550,6 +2011,7 @@ export function createSnowController(options = {}) {
     drawStage();
     drawRidge();
     drawFrost();
+    staticFrameDirty = false;
   }
 
   function isActive() {
@@ -1557,6 +2019,7 @@ export function createSnowController(options = {}) {
     if (!isLightTheme()) return false;
     if (document.hidden) return false;
     if (!windowFocused) return false;
+    if (stageEl && !stageIntersecting) return false;
     if (!stageEl && !composerFrameEl) return false;
     return true;
   }
@@ -1571,11 +2034,28 @@ export function createSnowController(options = {}) {
     lastRenderAt = -Infinity;
   }
 
+  function syncReducedMotionMelt() {
+    if (cachedReducedMotion && Math.abs(melt - cachedMeltTarget) > 0.002) {
+      melt = cachedMeltTarget;
+      staticFrameDirty = true;
+    }
+  }
+
+  function needsStaticRender() {
+    syncReducedMotionMelt();
+    if (staticFrameDirty) return true;
+    if (ridgeSurf && ridgeDirty) return true;
+    if (frostSurf && Math.round(melt * 220) !== frostDrawn) return true;
+    return false;
+  }
+
   function schedule() {
     if (dead || frameId !== null || !isActive()) return;
-    if (hasReducedMotion()) {
+    if (cachedReducedMotion) {
       if (pendingResize) readLayout();
-      renderAll();
+      if (needsStaticRender()) {
+        renderAll();
+      }
       return;
     }
     if (rafSyncDetected || inRafDispatch) {
@@ -1603,7 +2083,7 @@ export function createSnowController(options = {}) {
         frameId = id;
       }
     } else if (typeof setTimeout === 'function') {
-      frameId = setTimeout(() => tick(Date.now()), 22);
+      frameId = setTimeout(() => tick(nowMs()), 33);
     }
   }
 
@@ -1611,15 +2091,21 @@ export function createSnowController(options = {}) {
     frameId = null;
     if (!isActive()) return;
     if (pendingResize) readLayout();
-    if (hasReducedMotion()) {
-      renderAll();
+    if (cachedReducedMotion) {
+      if (needsStaticRender()) {
+        renderAll();
+      }
       return;
     }
-    const ts = typeof now === 'number' ? now : Date.now();
+    const ts = typeof now === 'number' ? now : nowMs();
+    const pointerMoving = pointer.active && ts < pointer.motionUntil;
     const interactive = Boolean(
-      puffs.length > 0 || pointer.active || wake.life > 0 || Math.abs(textMeltTarget() - melt) > 0.005,
+      puffs.length > 0 ||
+        pointerMoving ||
+        wake.life > 0.02 ||
+        Math.abs(cachedMeltTarget - melt) > 0.005,
     );
-    const minIntervalMs = interactive ? 16.4 : 21.8;
+    const minIntervalMs = interactive ? 16.4 : 33.2;
     if (lastRenderAt > 0 && ts - lastRenderAt < minIntervalMs) {
       schedule();
       return;
@@ -1631,10 +2117,18 @@ export function createSnowController(options = {}) {
     clock += dt;
     if (dt > 0) {
       updateRidge(dt);
-      updateStage(dt);
+      if (stageIntersecting) {
+        updateStage(dt, ts);
+      }
+      wake.life = Math.max(0, wake.life - dt * 2.5);
       updateFrost(dt);
     }
-    renderAll();
+    if (stageIntersecting) {
+      drawStage();
+    }
+    drawRidge();
+    drawFrost();
+    staticFrameDirty = false;
     schedule();
   }
 
@@ -1642,14 +2136,20 @@ export function createSnowController(options = {}) {
     pointer.active = false;
     pointer.vx = 0;
     pointer.vy = 0;
-    brushPoint = null;
+    pointer.motionUntil = 0;
+    brush.active = false;
     brushDistance = 0;
   }
 
   function onPointerMove(event) {
-    if (!isActive() || hasReducedMotion() || event.pointerType === 'touch') return;
-    if (stageEl) {
-      const cur = getSafeRect(stageEl);
+    if (!isActive() || cachedReducedMotion || event.pointerType === 'touch') return;
+    const perfNow = nowMs();
+    if (pendingResize) readLayout();
+    else refreshRectsIfNeeded(perfNow);
+    const evTime = typeof event.timeStamp === 'number' ? event.timeStamp : perfNow;
+
+    if (stageEl && stageIntersecting) {
+      const cur = stageRect;
       if (
         event.clientX >= cur.left &&
         event.clientX <= cur.left + cur.width &&
@@ -1658,7 +2158,7 @@ export function createSnowController(options = {}) {
       ) {
         const x = event.clientX - cur.left;
         const y = event.clientY - cur.top;
-        const dt = (event.timeStamp - pointer.stamp) / 1000;
+        const dt = (evTime - pointer.stamp) / 1000;
         if (pointer.active && dt > 0 && dt < 0.15) {
           const denom = Math.max(0.008, dt);
           pointer.vx = mix(pointer.vx, clamp((x - pointer.x) / denom, -950, 950), 0.55);
@@ -1669,7 +2169,8 @@ export function createSnowController(options = {}) {
         }
         pointer.x = x;
         pointer.y = y;
-        pointer.stamp = event.timeStamp;
+        pointer.stamp = evTime;
+        pointer.motionUntil = perfNow + 280;
         pointer.active = true;
       } else {
         pointer.active = false;
@@ -1677,30 +2178,36 @@ export function createSnowController(options = {}) {
     }
 
     if (!composerFrameEl || !ridgeWidth) return;
-    const rect = getSafeRect(composerFrameEl);
+    const rect = composerRect;
     const lx = event.clientX - rect.left;
     const ly = event.clientY - rect.top;
     if (lx < -10 || lx > rect.width + 10 || ly < -34 || ly > 24) {
-      brushPoint = null;
+      brush.active = false;
       brushDistance = 0;
       return;
     }
-    if (pendingResize) readLayout();
-    const prev = brushPoint;
-    brushPoint = { x: lx, y: ly, id: event.pointerId, stamp: event.timeStamp };
-    if (!prev || prev.id !== event.pointerId || event.timeStamp - prev.stamp > 600) {
+    const hadPrev = brush.active && brush.id === event.pointerId && evTime - brush.stamp <= 600;
+    const prevX = brush.x;
+    const prevY = brush.y;
+    const prevStamp = brush.stamp;
+    brush.active = true;
+    brush.x = lx;
+    brush.y = ly;
+    brush.id = event.pointerId;
+    brush.stamp = evTime;
+    if (!hadPrev) {
       brushDistance = 0;
       return;
     }
-    const dx = lx - prev.x;
-    const dy = ly - prev.y;
+    const dx = lx - prevX;
+    const dy = ly - prevY;
     const dist = Math.hypot(dx, dy);
     if (dist < 0.75) return;
-    const dt = Math.max(0.008, (event.timeStamp - prev.stamp) / 1000);
+    const dt = Math.max(0.008, (evTime - prevStamp) / 1000);
     const slices = Math.max(1, Math.ceil(Math.abs(dx) / 14));
     let removed = 0;
     for (let i = 1; i <= slices; i++) {
-      removed += excavate(mix(prev.x, lx, i / slices), dx / slices);
+      removed += excavate(mix(prevX, lx, i / slices), dx / slices);
     }
     brushDistance += dist;
     const vel = clamp(dx / dt, -240, 240);
@@ -1708,9 +2215,9 @@ export function createSnowController(options = {}) {
     wake.y = rect.top - stageRect.top - 12;
     wake.speed = clamp(vel, -550, 550);
     wake.life = 1;
-    if (removed > 0.1 && brushDistance >= 8 && event.timeStamp - lastPuff >= 28) {
+    if (removed > 0.1 && brushDistance >= 8 && evTime - lastPuff >= 28) {
       emitPuff(Math.round(random(8, 13)), lx, vel, 4);
-      lastPuff = event.timeStamp;
+      lastPuff = evTime;
       brushDistance = 0;
     }
   }
@@ -1719,9 +2226,30 @@ export function createSnowController(options = {}) {
     if (document.hidden) {
       stopClock();
       resetPointer();
-    } else if (isActive()) {
+      clearHiddenReleaseTimer();
+      if (typeof setTimeout === 'function') {
+        hiddenReleaseTimer = setTimeout(releaseBackingStores, HIDDEN_RELEASE_MS);
+      }
+    } else {
+      clearHiddenReleaseTimer();
       pendingResize = true;
-      schedule();
+      rectsDirty = true;
+      staticFrameDirty = true;
+      ridgeDirty = true;
+      frostDrawn = -1;
+      lastTextLen = refreshEditorMetrics();
+      syncReducedMotionMelt();
+      const needImmediateRestore = Boolean(
+        (stageSurf && stageSurf.canvas && stageSurf.canvas.width === 0) ||
+          (ridgeSurf && ridgeSurf.canvas && ridgeSurf.canvas.width === 0),
+      );
+      if (isLightTheme() && (stageEl || composerFrameEl) && (needImmediateRestore || !isActive())) {
+        readLayout();
+        renderAll();
+      }
+      if (isActive()) {
+        schedule();
+      }
     }
   }
 
@@ -1733,15 +2261,25 @@ export function createSnowController(options = {}) {
 
   function onWindowFocus() {
     windowFocused = true;
+    clearHiddenReleaseTimer();
+    lastTextLen = refreshEditorMetrics();
+    syncReducedMotionMelt();
     if (isActive()) {
       pendingResize = true;
+      rectsDirty = true;
       schedule();
     }
   }
 
   function onResize() {
     pendingResize = true;
+    rectsDirty = true;
+    staticFrameDirty = true;
     if (isActive()) schedule();
+  }
+
+  function onScroll() {
+    rectsDirty = true;
   }
 
   addGlobalListener(document, 'visibilitychange', onVisibilityChange);
@@ -1749,25 +2287,33 @@ export function createSnowController(options = {}) {
     addGlobalListener(window, 'blur', onWindowBlur);
     addGlobalListener(window, 'focus', onWindowFocus);
     addGlobalListener(window, 'resize', onResize, { passive: true });
+    addGlobalListener(window, 'scroll', onScroll, { passive: true, capture: true });
     addGlobalListener(window, 'pointermove', onPointerMove, { passive: true });
     addGlobalListener(window, 'pointercancel', resetPointer, { passive: true });
-    if (typeof window.matchMedia === 'function') {
-      const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    if (reducedMotionMq) {
       const onMotionChange = () => {
+        cachedReducedMotion = Boolean(reducedMotionMq && reducedMotionMq.matches);
         stopClock();
         puffs.length = 0;
+        puffsHadActive = false;
+        staticFrameDirty = true;
+        if (cachedReducedMotion) {
+          melt = cachedMeltTarget;
+          ridgeDirty = true;
+          dropIdleRidgeCache();
+        }
         if (isActive()) {
           pendingResize = true;
           schedule();
         }
       };
-      if (typeof mq.addEventListener === 'function') {
-        addGlobalListener(mq, 'change', onMotionChange);
-      } else if (typeof mq.addListener === 'function') {
-        mq.addListener(onMotionChange);
+      if (typeof reducedMotionMq.addEventListener === 'function') {
+        addGlobalListener(reducedMotionMq, 'change', onMotionChange);
+      } else if (typeof reducedMotionMq.addListener === 'function') {
+        reducedMotionMq.addListener(onMotionChange);
         globalListeners.push(() => {
           try {
-            mq.removeListener(onMotionChange);
+            reducedMotionMq.removeListener(onMotionChange);
           } catch {
             // 忽略解绑异常
           }
@@ -1779,11 +2325,14 @@ export function createSnowController(options = {}) {
   function sync(params) {
     if (dead) return;
     if (!isLightTheme()) {
+      clearHiddenReleaseTimer();
       stopClock();
       resetPointer();
       unmountStageCanvases();
       unmountComposerCanvases();
+      releaseAtlas();
       puffs.length = 0;
+      puffsHadActive = false;
       for (let i = 0; i < pools.length; i++) pools[i].length = 0;
       return;
     }
@@ -1797,14 +2346,38 @@ export function createSnowController(options = {}) {
 
     const comp = findComposerElements(validStage);
     mountComposer(comp.frame, comp.card, comp.editor);
+    rectsDirty = true;
 
+    const nextLen = refreshEditorMetrics();
+    if (!windowFocused) {
+      lastTextLen = nextLen;
+    }
+    if (!frostInitialized || cachedReducedMotion) {
+      if (Math.abs(melt - cachedMeltTarget) > 0.002) {
+        melt = cachedMeltTarget;
+        staticFrameDirty = true;
+      }
+      frostInitialized = true;
+    }
+
+    if (document.hidden) {
+      stopClock();
+      pendingResize = true;
+      const hasLiveBacking = Boolean(
+        (stageSurf && stageSurf.canvas && stageSurf.canvas.width > 0) ||
+          (ridgeSurf && ridgeSurf.canvas && ridgeSurf.canvas.width > 0),
+      );
+      if (hasLiveBacking && hiddenReleaseTimer === null && typeof setTimeout === 'function') {
+        hiddenReleaseTimer = setTimeout(releaseBackingStores, HIDDEN_RELEASE_MS);
+      }
+      return;
+    }
     if (pendingResize) {
       readLayout();
     }
-    melt = textMeltTarget();
     if (!isActive()) {
       stopClock();
-      if (!document.hidden && (stageEl || composerFrameEl)) {
+      if ((stageEl || composerFrameEl) && needsStaticRender()) {
         renderAll();
       }
       return;
@@ -1817,14 +2390,46 @@ export function createSnowController(options = {}) {
     if (!isLightTheme()) {
       return !stageEl && !composerFrameEl;
     }
-    if (stageEl && (!stageEl.isConnected || isStageBlocked(stageEl) || !stageSurf || !stageSurf.canvas.isConnected)) {
+    if (
+      stageEl &&
+      (!stageEl.isConnected ||
+        isStageBlocked(stageEl) ||
+        !stageSurf ||
+        !stageSurf.canvas.isConnected ||
+        stageSurf.canvas.parentElement !== stageEl ||
+        !foreSurf ||
+        !foreSurf.canvas.isConnected ||
+        foreSurf.canvas.parentElement !== stageEl)
+    ) {
       return false;
     }
     if (
       composerFrameEl &&
-      (!composerFrameEl.isConnected || !ridgeSurf || !ridgeSurf.canvas.isConnected || !frostSurf || !frostSurf.canvas.isConnected)
+      (!composerFrameEl.isConnected ||
+        !composerCardEl ||
+        !composerCardEl.isConnected ||
+        (composerCardEl !== composerFrameEl &&
+          typeof composerFrameEl.contains === 'function' &&
+          !composerFrameEl.contains(composerCardEl)) ||
+        !ridgeSurf ||
+        !ridgeSurf.canvas.isConnected ||
+        ridgeSurf.canvas.parentElement !== composerFrameEl ||
+        !frostSurf ||
+        !frostSurf.canvas.isConnected ||
+        frostSurf.canvas.parentElement !== composerCardEl)
     ) {
       return false;
+    }
+    // O(1) 快路径：验证舞台、输入框外框、内卡及编辑器均连通且归属稳定；缺失编辑器时回落查找新挂节点
+    if (
+      stageEl &&
+      composerFrameEl &&
+      composerCardEl &&
+      editorEl &&
+      editorEl.isConnected &&
+      (typeof composerCardEl.contains !== 'function' || composerCardEl.contains(editorEl))
+    ) {
+      return true;
     }
     const comp = findComposerElements(stageEl);
     if (comp.frame !== composerFrameEl || comp.card !== composerCardEl || comp.editor !== editorEl) {
@@ -1836,10 +2441,12 @@ export function createSnowController(options = {}) {
   function destroy() {
     if (dead) return;
     dead = true;
+    clearHiddenReleaseTimer();
     stopClock();
     resetPointer();
     unmountStageCanvases();
     unmountComposerCanvases();
+    releaseAtlas();
     if (resizeObserver) {
       try {
         resizeObserver.disconnect();
@@ -1848,12 +2455,21 @@ export function createSnowController(options = {}) {
       }
       resizeObserver = null;
     }
+    if (intersectionObserver) {
+      try {
+        intersectionObserver.disconnect();
+      } catch {
+        // 忽略断开异常
+      }
+      intersectionObserver = null;
+    }
     for (let i = 0; i < globalListeners.length; i++) {
       globalListeners[i]();
     }
     globalListeners.length = 0;
     for (let i = 0; i < pools.length; i++) pools[i].length = 0;
     puffs.length = 0;
+    puffsHadActive = false;
     const leftovers = document.querySelectorAll('canvas[data-dxl-snow]');
     for (let i = 0; i < leftovers.length; i++) {
       if (leftovers[i] !== document.documentElement) leftovers[i].remove();

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs, {
   existsSync,
   mkdirSync,
@@ -7,6 +8,7 @@ import fs, {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -47,7 +49,7 @@ import {
   installPlugin,
   uninstallPlugin,
 } from '../src/plugin.js';
-import { getPayloadCacheScriptPath } from '../src/runner.js';
+import { getPayloadCacheScriptPath, isProcessAlive } from '../src/runner.js';
 import { createMockAntigravityPage } from './helpers/mock-dom.mjs';
 
 const ROOT = new URL('../', import.meta.url);
@@ -346,6 +348,7 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
     const manifestArgs = buildSidecarManifest().args;
     assert.ok(manifestArgs.includes('--max-semi-space-size=1'));
     assert.ok(manifestArgs.includes('--max-old-space-size=24'));
+    assert.ok(manifestArgs.includes('--dxl-sidecar'));
     assert.equal(manifestArgs.includes('--optimize-for-size'), false);
 
     const cfg = JSON.parse(readFileSync(configFile, 'utf8'));
@@ -1058,6 +1061,124 @@ test('Sidecar 冷却期复用扫描，定向修复延迟创建及覆盖的 agy-s
         sidecarChild.kill('SIGKILL');
       } catch {}
     }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('审计回归：uninstallPlugin 先停 Sidecar 再撤回快捷方式，且无参卸载自动回退 settings.json 自定义端口', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dxl-plugin-port-order-'));
+  const home = join(dir, 'home');
+  const isolatedEnv = isolatedHomeEnv(home);
+  const silentLogger = { log: () => {}, warn: () => {}, error: () => {} };
+  let sidecarChild = null;
+  let removedPages = 0;
+  const mockSockets = new Set();
+  const mockCdp = createServer((req, res) => {
+    if (req.url === '/json/list') {
+      const port = mockCdp.address().port;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify([
+          {
+            id: 'custom-port-page',
+            type: 'page',
+            title: 'Antigravity Custom Port',
+            url: `https://127.0.0.1:${port}/c/1`,
+            webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/custom-port-page`,
+          },
+        ]),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  mockCdp.on('upgrade', (req, socket) => {
+    mockSockets.add(socket);
+    socket.on('close', () => mockSockets.delete(socket));
+    const key = req.headers['sec-websocket-key'];
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    socket.on('data', (chunk) => {
+      // 解析第一条 Runtime.evaluate 请求并回传成功结果
+      if (chunk.length < 6) return;
+      const b1 = chunk[1];
+      let len = b1 & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        len = chunk.readUInt16BE(2);
+        off = 4;
+      }
+      const mask = chunk.subarray(off, off + 4);
+      const body = Buffer.from(chunk.subarray(off + 4, off + 4 + len));
+      for (let i = 0; i < body.length; i++) body[i] ^= mask[i & 3];
+      try {
+        const msg = JSON.parse(body.toString('utf8'));
+        if (msg.method === 'Runtime.evaluate') {
+          removedPages += 1;
+          const resp = Buffer.from(JSON.stringify({ id: msg.id, result: { result: { value: { removed: true } } } }));
+          const hdr = resp.length < 126
+            ? Buffer.from([0x81, resp.length])
+            : Buffer.from([0x81, 126, (resp.length >> 8) & 0xff, resp.length & 0xff]);
+          socket.write(Buffer.concat([hdr, resp]));
+        }
+      } catch {}
+    });
+  });
+
+  await new Promise((r) => mockCdp.listen(0, '127.0.0.1', r));
+  const customPort = mockCdp.address().port;
+
+  try {
+    await installPlugin({
+      rootDir: ROOT,
+      home,
+      platform: 'win32',
+      env: isolatedEnv,
+      port: customPort,
+      logger: silentLogger,
+    });
+    const paths = getPluginPaths({ home, env: isolatedEnv });
+
+    // 启动一个长驻子进程冒充 Sidecar，并检查在调用 removeDesktopLaunchConfig（execPowerShell）之前它已经被停止
+    sidecarChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+    writeFileSync(paths.sidecarPidFile, `${sidecarChild.pid}\n`, 'utf8');
+    const fakeLnkPath = join(dir, 'Antigravity.lnk');
+    writeFileSync(
+      fakeLnkPath,
+      createSyntheticLnk({
+        target: 'C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe',
+        args: `${DEBUG_PORT_FLAG} ${DEBUG_ADDRESS_FLAG}`,
+      }),
+    );
+    writeFileSync(
+      paths.launchStateFile,
+      JSON.stringify({ windowsShortcuts: { [fakeLnkPath]: [DEBUG_PORT_FLAG, DEBUG_ADDRESS_FLAG] } }),
+      'utf8',
+    );
+    let sidecarAliveAtRevert = null;
+    await uninstallPlugin({
+      home,
+      platform: 'win32',
+      env: isolatedEnv,
+      portFile: join(dir, 'missing-port'),
+      logger: silentLogger,
+      execPowerShell: async () => {
+        sidecarAliveAtRevert = isProcessAlive(sidecarChild.pid);
+      },
+    });
+    assert.equal(sidecarAliveAtRevert, false, '撤回快捷方式前必须先停止 Sidecar，防止自愈回写竞态');
+    assert.equal(removedPages, 1, '未传 --port 时 uninstallPlugin 应自动回退读取 settings.json 中的自定义端口清理页面');
+  } finally {
+    if (sidecarChild && sidecarChild.exitCode === null) {
+      try {
+        sidecarChild.kill('SIGKILL');
+      } catch {}
+    }
+    for (const sock of mockSockets) sock.destroy();
+    await new Promise((r) => mockCdp.close(r));
     rmSync(dir, { recursive: true, force: true });
   }
 });

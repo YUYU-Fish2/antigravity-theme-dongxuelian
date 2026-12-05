@@ -148,7 +148,7 @@ export function buildPluginLogoSvg() {
 export function buildSidecarManifest() {
   return {
     command: 'node',
-    args: ['--max-semi-space-size=1', '--max-old-space-size=24', 'main.mjs'],
+    args: ['--max-semi-space-size=1', '--max-old-space-size=24', 'main.mjs', '--dxl-sidecar'],
     restart_policy: 'always',
     display_name: '冬雪莲主题',
     description: '由 Antigravity 宿主托管生命周期并零轮询注入暖纸白浅色主题与简体中文汉化',
@@ -1076,34 +1076,13 @@ export async function uninstallPlugin(options = {}) {
   });
 
   readHostConfig(paths.configFile);
-  const revertRes = await removeDesktopLaunchConfig({
-    platform,
-    home,
-    env,
-    stateFile: paths.launchStateFile,
-    execPowerShell: options.execPowerShell,
-  });
+  const savedSettings = existsSync(paths.settingsFile) ? readJsonObject(paths.settingsFile) : null;
+  const savedPortNum = Number(savedSettings?.port);
+  const validSavedPort =
+    Number.isInteger(savedPortNum) && savedPortNum >= 1 && savedPortNum <= 65535 ? savedPortNum : undefined;
+  const effectivePort = options.port !== undefined ? options.port : validSavedPort;
 
-  const sidecarStop = tryStopWatcherByPidFile(paths.sidecarPidFile, logger);
-  if (sidecarStop.signaled && sidecarStop.pid) {
-    const deadline = Date.now() + 600;
-    while (isProcessAlive(sidecarStop.pid) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 30));
-    }
-  }
-
-  const portFile = options.portFile || getPortFilePath({ platform, env, home });
-  const removeRes = await removeOnce({
-    ...options,
-    portFile,
-    pidFile: paths.pidFile,
-    logger,
-    skipAutostartHint: true,
-  }).catch(() => ({ stoppedWatcher: false }));
-  if (removeRes?.stoppedWatcher) {
-    await new Promise((r) => setTimeout(r, 150));
-  }
-
+  // 先从宿主配置注销插件与 Sidecar（阻止 restart_policy: always 在停进程瞬间拉起新实例）
   if (existsSync(paths.configFile)) {
     const config = readHostConfig(paths.configFile);
     if (config.plugins && Object.prototype.hasOwnProperty.call(config.plugins, PLUGIN_ID)) {
@@ -1114,6 +1093,40 @@ export async function uninstallPlugin(options = {}) {
     }
     atomicWriteJson(paths.configFile, config);
   }
+
+  // 再停止正在运行的 Sidecar，防止卸载撤回快捷方式期间被运行中 Sidecar 的自愈逻辑回写
+  const sidecarStop = tryStopWatcherByPidFile(paths.sidecarPidFile, logger);
+  let sidecarStillRunning = Boolean(sidecarStop.unverifiedAlive);
+  if (sidecarStop.signaled && sidecarStop.pid) {
+    const deadline = Date.now() + 1500;
+    while (isProcessAlive(sidecarStop.pid) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    sidecarStillRunning = isProcessAlive(sidecarStop.pid);
+    if (sidecarStillRunning) {
+      logger.warn(`[冬雪莲] 警告：Sidecar 进程 (PID ${sidecarStop.pid}) 在 1500ms 内尚未退出，将继续尝试清理配置。`);
+    }
+  } else if (sidecarStillRunning) {
+    logger.warn(`[冬雪莲] 警告：无法确认 Sidecar 进程 (PID ${sidecarStop.pid}) 身份，已保留 .sidecar.pid 记录并继续清理其余配置。`);
+  }
+
+  const revertRes = await removeDesktopLaunchConfig({
+    platform,
+    home,
+    env,
+    stateFile: paths.launchStateFile,
+    execPowerShell: options.execPowerShell,
+  });
+
+  const portFile = options.portFile || getPortFilePath({ platform, env, home });
+  const removeRes = await removeOnce({
+    ...options,
+    port: effectivePort,
+    portFile,
+    pidFile: paths.pidFile,
+    logger,
+    skipAutostartHint: true,
+  }).catch(() => ({ stoppedWatcher: false }));
 
   let removedPluginDir = false;
   if (existsSync(paths.pluginDir)) {
@@ -1128,7 +1141,9 @@ export async function uninstallPlugin(options = {}) {
 
   unlinkQuietly(paths.statusFile);
   unlinkQuietly(paths.pidFile);
-  unlinkQuietly(paths.sidecarPidFile);
+  if (!sidecarStillRunning) {
+    unlinkQuietly(paths.sidecarPidFile);
+  }
   unlinkQuietly(paths.payloadCacheFile);
   unlinkQuietly(getPayloadCacheScriptPath(paths.payloadCacheFile));
   unlinkQuietly(paths.payloadCacheFile.endsWith('.json')
@@ -1155,6 +1170,7 @@ export async function uninstallPlugin(options = {}) {
     removedPluginDir,
     revertedShortcuts: revertRes.revertedCount,
     revertedAgySwitch: revertRes.revertedAgySwitch || 0,
+    sidecarStillRunning,
   };
 }
 

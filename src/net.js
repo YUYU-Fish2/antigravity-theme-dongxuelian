@@ -11,7 +11,9 @@ import { get as httpGet, request as httpRequest } from 'node:http';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_JSON_BYTES = 8 * 1024 * 1024;
-const MAX_FRAME_BYTES = 64 * 1024 * 1024;
+const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+const MAX_FRAME_BYTES = MAX_MESSAGE_BYTES;
+const MAX_FRAGMENT_COUNT = 4096;
 
 function truncateUtf8Buffer(text, maxBytes) {
   const raw = String(text ?? '');
@@ -46,8 +48,8 @@ export function httpGetJson(url, { timeoutMs = 2000 } = {}) {
     };
     const req = httpGet(url, { agent: false, headers: { Accept: 'application/json' } }, (res) => {
       if (res.statusCode !== 200) {
-        res.resume();
         finish(reject, new Error(`返回异常状态码：${res.statusCode}`));
+        req.destroy();
         return;
       }
       const chunks = [];
@@ -126,6 +128,7 @@ export class MiniWebSocket {
     this._chunks = [];
     this._buffered = 0;
     this._fragments = [];
+    this._fragmentBytes = 0;
     this._closeEmitted = false;
     this._closeTimer = null;
 
@@ -213,36 +216,69 @@ export class MiniWebSocket {
     if (head && head.length) this._onData(head);
   }
 
+  _peekHeaderBytes(count) {
+    if (this._chunks.length === 1) {
+      return this._chunks[0];
+    }
+    const header = Buffer.allocUnsafe(Math.min(count, this._buffered));
+    let written = 0;
+    for (let i = 0; i < this._chunks.length && written < header.length; i++) {
+      const part = this._chunks[i];
+      const take = Math.min(part.length, header.length - written);
+      part.copy(header, written, 0, take);
+      written += take;
+    }
+    return header;
+  }
+
   _onData(chunk) {
     if (this.readyState !== 1) return;
     this._chunks.push(chunk);
     this._buffered += chunk.length;
     while (this._buffered >= 2 && this.readyState === 1) {
-      const buf = this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks, this._buffered);
-      this._chunks = [buf];
-      const b0 = buf[0];
-      const b1 = buf[1];
+      // 仅读取帧头字节判断长度，在整帧尚未收齐前不反复全量 Buffer.concat，避免大消息退化为 O(n^2)
+      const head = this._peekHeaderBytes(14);
+      const b0 = head[0];
+      const b1 = head[1];
+      const opcode = b0 & 0x0f;
       let len = b1 & 0x7f;
       let offset = 2;
       if (len === 126) {
-        if (buf.length < 4) return;
-        len = buf.readUInt16BE(2);
+        if (this._buffered < 4) return;
+        len = head.readUInt16BE(2);
         offset = 4;
       } else if (len === 127) {
-        if (buf.length < 10) return;
-        const bigLen = buf.readBigUInt64BE(2);
-        if ((buf[2] & 0x80) !== 0 || bigLen > BigInt(MAX_FRAME_BYTES)) {
+        if (this._buffered < 10) return;
+        const bigLen = head.readBigUInt64BE(2);
+        if ((head[2] & 0x80) !== 0 || bigLen > BigInt(MAX_FRAME_BYTES)) {
           this._fail(new Error(`WebSocket 帧长度非法或超出安全上限：${bigLen}`));
           return;
         }
         len = Number(bigLen);
         offset = 10;
       }
+      // 帧头就绪即按操作码校验预算，避免等到超限大帧全部收齐才拒绝
+      if (opcode >= 0x8) {
+        if (len > 125) {
+          this._fail(new Error(`WebSocket 控制帧长度非法：${len}`));
+          return;
+        }
+      } else if (opcode === 0x0 || opcode === 0x1 || opcode === 0x2) {
+        if (this._fragmentBytes + len > MAX_MESSAGE_BYTES) {
+          this._fail(new Error(`WebSocket 消息累计长度超出安全上限：${this._fragmentBytes + len}`));
+          return;
+        }
+        if (this._fragments.length >= MAX_FRAGMENT_COUNT) {
+          this._fail(new Error(`WebSocket 分片数量超出安全上限：${this._fragments.length}`));
+          return;
+        }
+      }
       const masked = (b1 & 0x80) !== 0;
       const maskOffset = offset;
       if (masked) offset += 4;
-      if (buf.length < offset + len) return;
+      if (this._buffered < offset + len) return;
 
+      const buf = this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks, this._buffered);
       let payload = buf.subarray(offset, offset + len);
       if (masked) {
         payload = Buffer.from(payload);
@@ -251,7 +287,7 @@ export class MiniWebSocket {
       const rest = buf.subarray(offset + len);
       this._chunks = rest.length ? [rest] : [];
       this._buffered = rest.length;
-      this._handleFrame((b0 & 0x80) !== 0, b0 & 0x0f, payload);
+      this._handleFrame((b0 & 0x80) !== 0, opcode, payload);
     }
   }
 
@@ -271,11 +307,18 @@ export class MiniWebSocket {
     }
     if (opcode === 0xa) return;
     if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
+      this._fragmentBytes += payload.length;
+      if (this._fragmentBytes > MAX_MESSAGE_BYTES) {
+        this._fail(new Error(`WebSocket 消息累计长度超出安全上限：${this._fragmentBytes}`));
+        return;
+      }
       // 复制分片，避免持有整个接收缓冲区
       this._fragments.push(fin && this._fragments.length === 0 ? payload : Buffer.from(payload));
       if (!fin) return;
-      const data = this._fragments.length === 1 ? this._fragments[0] : Buffer.concat(this._fragments);
+      const totalBytes = this._fragmentBytes;
+      const data = this._fragments.length === 1 ? this._fragments[0] : Buffer.concat(this._fragments, totalBytes);
       this._fragments = [];
+      this._fragmentBytes = 0;
       this._emit('message', { data: data.toString('utf8') });
     }
   }
@@ -334,6 +377,7 @@ export class MiniWebSocket {
     this._chunks = [];
     this._buffered = 0;
     this._fragments = [];
+    this._fragmentBytes = 0;
     this._emit('close', {});
     this._listeners.clear();
   }

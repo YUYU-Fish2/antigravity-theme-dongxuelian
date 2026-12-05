@@ -20,8 +20,9 @@ import {
   listPages,
   readPort,
 } from '../src/cdp.js';
-import { MiniWebSocket } from '../src/net.js';
-import { computePayloadFingerprint } from '../src/watch.js';
+import { MiniWebSocket, httpGetJson } from '../src/net.js';
+import { assertLocalCdpWsUrl } from '../src/cdp-client.js';
+import { cleanupExitedPidFile, computePayloadFingerprint, isOurElectronNodeCommandLine } from '../src/watch.js';
 import { getPayloadCacheScriptPath, injectOnce, parseCliArgs, prepareRuntimePayload, removeOnce, startWatch } from '../src/runner.js';
 import { startMockCdpServer } from './helpers/mock-cdp.mjs';
 import { createMockAntigravityPage } from './helpers/mock-dom.mjs';
@@ -1442,5 +1443,219 @@ test('丝滑启动：两阶段骨架抢先上色、完整包无缝接管、预�
   } finally {
     await server.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('审计回归：Electron Sidecar 命令行识别、PID 归属清理、stop 撤销预注册、WS 跨分片上限与本机回环校验', async () => {
+  // 1. P0-1: isOurElectronNodeCommandLine 精准放行真机相对路径/新标识 Sidecar 与守护，严禁误杀其他插件与 GUI 进程
+  assert.equal(
+    isOurElectronNodeCommandLine('"C:\\Program Files\\Antigravity\\Antigravity.exe" "C:\\Users\\a\\.gemini\\config\\plugins\\antigravity-theme-dongxuelian\\sidecars\\theme\\main.mjs"'),
+    true,
+  );
+  assert.equal(
+    isOurElectronNodeCommandLine('"C:\\Users\\a\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe" --import=file:///C:/Users/a/.gemini/antigravity/lib/node_modules/sidecar_sdk/register_loader.js --max-semi-space-size=1 --max-old-space-size=24 main.mjs'),
+    true,
+    '应兼容 Antigravity 2.x 以 cwd 相对路径启动的旧版真机 Sidecar',
+  );
+  assert.equal(
+    isOurElectronNodeCommandLine('"C:\\Users\\a\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe" --import=file:///C:/Users/a/.gemini/antigravity/lib/node_modules/sidecar_sdk/register_loader.js main.mjs --dxl-sidecar'),
+    true,
+    '应识别带 --dxl-sidecar 唯一标识的新版 Sidecar',
+  );
+  assert.equal(
+    isOurElectronNodeCommandLine('"C:\\Users\\a\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe" --import=file:///C:/Users/a/.gemini/antigravity/lib/node_modules/sidecar_sdk/register_loader.js main.mjs'),
+    false,
+    '不得误判其他第三方 Antigravity 插件 Sidecar',
+  );
+  assert.equal(
+    isOurElectronNodeCommandLine('"C:\\Program Files\\Antigravity\\Antigravity.exe" "E:\\repo\\bin\\watch.js" --daemon'),
+    true,
+  );
+  assert.equal(
+    isOurElectronNodeCommandLine('"C:\\Program Files\\OtherApp\\electron.exe" "D:\\other\\main.mjs"'),
+    false,
+    '不得仅凭通用脚本文件名 main.mjs 误判无关进程',
+  );
+  assert.equal(
+    isOurElectronNodeCommandLine('"C:\\Program Files\\Antigravity\\Antigravity.exe" --remote-debugging-port=0 --remote-debugging-address=127.0.0.1'),
+    false,
+    '绝不得将 Antigravity GUI 主进程误判为本主题进程',
+  );
+  assert.equal(
+    isOurElectronNodeCommandLine('"C:\\Program Files\\Antigravity\\Antigravity.exe" --type=renderer --app-path="antigravity-theme-dongxuelian"'),
+    false,
+    '绝不得将带 --type= 的 Electron 子进程误判为本主题进程',
+  );
+  assert.equal(isOurElectronNodeCommandLine('"C:\\Program Files\\OtherApp\\electron.exe" index.js'), false);
+  assert.equal(
+    isOurElectronNodeCommandLine('"C:\\Program Files\\OtherApp\\electron.exe" "C:\\OtherRepo\\bin\\watch.js" --daemon'),
+    false,
+    '不得把其他项目的通用 bin/watch.js --daemon 误判为本主题进程',
+  );
+
+  // 2. P1-6: cleanupExitedPidFile 仅在 PID 文件内容仍归属已退出旧 PID 时才删除，不误删新实例覆写的 PID
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dxl-pid-owner-'));
+  const pidPath = join(tmpDir, '.watch.pid');
+  try {
+    writeFileSync(pidPath, `${process.pid}\n`, 'utf8');
+    cleanupExitedPidFile(pidPath, 99999999);
+    assert.equal(existsSync(pidPath), true, 'PID 文件已被新进程覆写时不得被旧进程清理误删');
+    assert.equal(readFileSync(pidPath, 'utf8').trim(), String(process.pid));
+
+    writeFileSync(pidPath, '99999999\n', 'utf8');
+    cleanupExitedPidFile(pidPath, 99999999);
+    assert.equal(existsSync(pidPath), false, 'PID 文件归属已退出旧进程时应正常清理');
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. P1-7: assertLocalCdpWsUrl 与 CdpSession 拒绝非本机回环地址、非法/缺失端口与跨端口地址
+  assert.equal(assertLocalCdpWsUrl('ws://127.0.0.1:9222/devtools/page/1'), 'ws://127.0.0.1:9222/devtools/page/1');
+  assert.equal(assertLocalCdpWsUrl('ws://localhost:9222/devtools/page/1', { expectedPort: 9222 }), 'ws://localhost:9222/devtools/page/1');
+  assert.equal(assertLocalCdpWsUrl('ws://[::1]:9222/devtools/page/1'), 'ws://[::1]:9222/devtools/page/1');
+  assert.equal(
+    assertLocalCdpWsUrl('ws://[::1]:80/devtools/page/1', { expectedPort: 80 }),
+    'ws://[::1]/devtools/page/1',
+    '显式 :80 默认端口应被合法接受并通过端口一致性校验',
+  );
+  assert.equal(assertLocalCdpWsUrl('ws://127.0.0.1:80/devtools/page/1', { expectedPort: 80 }), 'ws://127.0.0.1/devtools/page/1');
+  assert.throws(() => assertLocalCdpWsUrl('ws://192.168.1.5:9222/devtools/page/1'), /非本机回环/);
+  assert.throws(() => assertLocalCdpWsUrl('ws://127.0.0.1/devtools/page/1'), /缺少有效端口/);
+  assert.throws(() => assertLocalCdpWsUrl('ws://127.0.0.1:0/devtools/page/1'), /无效的调试端口号/);
+  assert.throws(() => assertLocalCdpWsUrl('ws://127.0.0.1:9333/devtools/page/1', { expectedPort: 9222 }), /不一致/);
+  assert.throws(() => new CdpSession('ws://evil.example:9222/devtools/page/1'), /非本机回环/);
+
+  // 4. P1-7: MiniWebSocket 分块大帧 O(n) 解码、跨分片总字节上限保护及 httpGetJson 非 200 快速销毁
+  const encodeServerFrame = (fin, opcode, payload) => {
+    const len = payload.length;
+    let hdr;
+    if (len < 126) {
+      hdr = Buffer.from([(fin ? 0x80 : 0) | opcode, len]);
+    } else if (len <= 0xffff) {
+      hdr = Buffer.alloc(4);
+      hdr[0] = (fin ? 0x80 : 0) | opcode;
+      hdr[1] = 126;
+      hdr.writeUInt16BE(len, 2);
+    } else {
+      hdr = Buffer.alloc(10);
+      hdr[0] = (fin ? 0x80 : 0) | opcode;
+      hdr[1] = 127;
+      hdr.writeBigUInt64BE(BigInt(len), 2);
+    }
+    return Buffer.concat([hdr, payload]);
+  };
+
+  const wsSockets = new Set();
+  const netServer = createServer((req, res) => {
+    if (req.url === '/status-500') {
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      res.write('server error body');
+      // 故意不调用 res.end()，验证 httpGetJson 立即 req.destroy() 而不挂起
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  netServer.on('upgrade', (req, socket) => {
+    wsSockets.add(socket);
+    socket.on('close', () => wsSockets.delete(socket));
+    const key = req.headers['sec-websocket-key'];
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    if (req.url === '/chunked-frame') {
+      const text = '冬雪莲'.repeat(4000);
+      const fullFrame = encodeServerFrame(true, 0x1, Buffer.from(text, 'utf8'));
+      // 拆成小 TCP 分块依次发送，验证帧头预读与一次拼装
+      let pos = 0;
+      const sendNext = () => {
+        if (socket.destroyed || pos >= fullFrame.length) return;
+        const next = Math.min(pos + 512, fullFrame.length);
+        socket.write(fullFrame.subarray(pos, next));
+        pos = next;
+        if (pos < fullFrame.length) setImmediate(sendNext);
+      };
+      sendNext();
+    } else if (req.url === '/fragment-overflow') {
+      // 连续发送 5 个 4 MiB 分片（合计 20 MiB > 16 MiB 限制），客户端应立即拒绝并断开
+      const fourMb = Buffer.alloc(4 * 1024 * 1024, 0x61);
+      socket.write(encodeServerFrame(false, 0x1, fourMb));
+      for (let i = 0; i < 4; i++) {
+        if (socket.destroyed) break;
+        socket.write(encodeServerFrame(i === 3, 0x0, fourMb));
+      }
+    }
+  });
+  await new Promise((r) => netServer.listen(0, '127.0.0.1', r));
+  const netPort = netServer.address().port;
+
+  try {
+    // 非 200 立即拒绝（不应等到 2000ms 超时）
+    const t0 = Date.now();
+    await assert.rejects(() => httpGetJson(`http://127.0.0.1:${netPort}/status-500`, { timeoutMs: 2000 }), /500/);
+    assert.ok(Date.now() - t0 < 800, 'httpGetJson 遇到非 200 应立即销毁 socket 而不等待响应体结束');
+
+    // 小分块 TCP 流完整重组
+    const receivedText = await new Promise((resolve, reject) => {
+      const ws = new MiniWebSocket(`ws://127.0.0.1:${netPort}/chunked-frame`);
+      ws.addEventListener('message', (ev) => {
+        ws.close();
+        resolve(ev.data);
+      });
+      ws.addEventListener('error', (ev) => reject(new Error(ev.message)));
+    });
+    assert.equal(receivedText, '冬雪莲'.repeat(4000));
+
+    // 跨分片总字节超过 16 MiB 上限拒绝
+    const overflowErr = await new Promise((resolve, reject) => {
+      const ws = new MiniWebSocket(`ws://127.0.0.1:${netPort}/fragment-overflow`);
+      let errMsg = null;
+      ws.addEventListener('error', (ev) => {
+        errMsg = ev.message;
+      });
+      ws.addEventListener('close', () => {
+        if (errMsg) resolve(errMsg);
+        else reject(new Error('跨分片超过 16 MiB 未触发 error'));
+      });
+    });
+    assert.match(overflowErr, /累计长度超出安全上限/);
+  } finally {
+    for (const sock of wsSockets) sock.destroy();
+    await new Promise((r) => netServer.close(r));
+  }
+
+  // 5. P1-6: startWatch.stop() 关闭页面会话前应撤销 Page.removeScriptToEvaluateOnNewDocument
+  const domMap = new Map();
+  const cdpServer = await startMockCdpServer({
+    onEvaluate: (pageState, expr) => {
+      if (!domMap.has(pageState.id)) domMap.set(pageState.id, createMockAntigravityPage({ light: true }));
+      return domMap.get(pageState.id).evaluate(expr);
+    },
+  });
+  const stopDir = mkdtempSync(join(tmpdir(), 'dxl-stop-unreg-'));
+  const stopPortFile = join(stopDir, 'DevToolsActivePort');
+  const stopPidFile = join(stopDir, '.watch.pid');
+  writeFileSync(stopPortFile, `${cdpServer.port}\n`, 'utf8');
+  try {
+    cdpServer.addPage({ id: 'unreg-win', title: 'Antigravity Unreg' });
+    const watcher = await startWatch({
+      rootDir: ROOT,
+      portFile: stopPortFile,
+      pidFile: stopPidFile,
+      i18n: false,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    const st = cdpServer.getPageState('unreg-win');
+    const regWait = Date.now() + 1000;
+    while (st.docScripts.size < 1 && Date.now() < regWait) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(st.docScripts.size, 1, '运行期应存在新文档预注册脚本');
+    await watcher.stop();
+    assert.equal(st.docScripts.size, 0, 'startWatch.stop() 应撤销所有页面上的新文档预注册脚本');
+  } finally {
+    await cdpServer.close();
+    rmSync(stopDir, { recursive: true, force: true });
   }
 });

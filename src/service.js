@@ -841,6 +841,13 @@ export async function uninstallTheme(options = {}) {
   const logger = options.logger ?? console;
   const execFileImpl = options.execFileImpl || execFileAsync;
 
+  // 先读取已保存的安装端口，再清理自启文件（unregisterAutostart 会删除 install-state.json）
+  const installState = readInstallState(paths.stateFile);
+  const savedPortNum = Number(installState?.options?.port);
+  const validSavedPort =
+    Number.isInteger(savedPortNum) && savedPortNum >= 1 && savedPortNum <= 65535 ? savedPortNum : undefined;
+  const effectivePort = options.port !== undefined ? options.port : validSavedPort;
+
   const { removedAutostart } = await unregisterAutostart({
     rootDir,
     platform,
@@ -851,6 +858,7 @@ export async function uninstallTheme(options = {}) {
 
   const removeRes = await removeOnce({
     ...options,
+    port: effectivePort,
     rootDir,
     pidFile: paths.pidFile,
     logger,

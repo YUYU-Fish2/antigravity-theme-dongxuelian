@@ -137,6 +137,42 @@ export function readPort(portFile = getPortFilePath(), options = {}) {
  * @param {number} [options.timeoutMs]
  * @returns {Promise<string|null>}
  */
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/**
+ * 校验 CDP WebSocket 地址必须指向本机回环地址与合法端口，防止被非本机调试 URL 误连。
+ * @param {string} wsUrl
+ * @param {object} [options]
+ * @param {number} [options.expectedPort]
+ * @returns {string}
+ */
+export function assertLocalCdpWsUrl(wsUrl, { expectedPort } = {}) {
+  const raw = String(wsUrl);
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`无效的 CDP WebSocket 地址：${wsUrl}`);
+  }
+  if (parsed.protocol !== 'ws:') {
+    throw new Error(`仅允许 ws:// 本机 CDP 地址：${wsUrl}`);
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host)) {
+    throw new Error(`拒绝连接非本机回环 CDP 地址：${wsUrl}`);
+  }
+  // Node 的 URL 会把 ws:// 默认端口 :80 归一化为空字符串，此处显式区分 :80 与缺失端口
+  const explicitDefaultPort = !parsed.port && /^ws:\/\/(?:\[[^\]]+\]|[^/:?#]+):80(?:[/?#]|$)/i.test(raw);
+  if (!parsed.port && !explicitDefaultPort) {
+    throw new Error(`CDP WebSocket 地址缺少有效端口：${wsUrl}`);
+  }
+  const parsedPort = validatePort(parsed.port || 80);
+  if (expectedPort !== undefined && parsedPort !== expectedPort) {
+    throw new Error(`CDP WebSocket 端口（${parsedPort}）与发现端口（${expectedPort}）不一致：${wsUrl}`);
+  }
+  return parsed.toString();
+}
+
 export async function fetchBrowserWsUrl(port, { fetchImpl, timeoutMs = 2000 } = {}) {
   const validPort = validatePort(port);
   const info = await fetchCdpJson(
@@ -144,9 +180,10 @@ export async function fetchBrowserWsUrl(port, { fetchImpl, timeoutMs = 2000 } = 
     '/json/version',
     { fetchImpl, timeoutMs },
   );
-  return typeof info?.webSocketDebuggerUrl === 'string' && info.webSocketDebuggerUrl
-    ? info.webSocketDebuggerUrl
-    : null;
+  if (typeof info?.webSocketDebuggerUrl !== 'string' || !info.webSocketDebuggerUrl) {
+    return null;
+  }
+  return assertLocalCdpWsUrl(info.webSocketDebuggerUrl, { expectedPort: validPort });
 }
 
 /**
@@ -169,6 +206,11 @@ export async function listPages(port, { fetchImpl, timeoutMs = 2000 } = {}) {
       return false;
     }
     if (typeof item.webSocketDebuggerUrl !== 'string' || !item.webSocketDebuggerUrl) {
+      return false;
+    }
+    try {
+      assertLocalCdpWsUrl(item.webSocketDebuggerUrl, { expectedPort: validPort });
+    } catch {
       return false;
     }
     // 只保留 Antigravity 自身界面，排除内置浏览器中的外部网站、about:blank、devtools 等
@@ -206,7 +248,7 @@ export class CdpSession {
     if (typeof WebSocketImpl !== 'function') {
       throw new Error('WebSocketImpl 必须是 WebSocket 构造函数');
     }
-    this.wsUrl = wsUrl;
+    this.wsUrl = assertLocalCdpWsUrl(wsUrl);
     this.WebSocketImpl = WebSocketImpl;
     this.timeoutMs = timeoutMs;
     this.ws = null;

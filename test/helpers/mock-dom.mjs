@@ -504,10 +504,12 @@ export function createMockAntigravityPage({ light = true } = {}) {
     constructor(cb) {
       this.cb = cb;
       this.connected = false;
+      this.options = null;
       observers.push(this);
     }
-    observe() {
+    observe(_target, opts) {
       this.connected = true;
+      this.options = opts || null;
     }
     disconnect() {
       this.connected = false;

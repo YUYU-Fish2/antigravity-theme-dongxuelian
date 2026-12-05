@@ -319,6 +319,47 @@ export function isProcessAlive(pid) {
 }
 
 /**
+ * 校验 `ELECTRON_RUN_AS_NODE=1` 拉起的 Antigravity/Electron 进程命令行是否属于本主题守护/Sidecar，
+ * 严禁将 Antigravity GUI 主进程或渲染进程误判为本主题进程。
+ * @param {string} cmdLine
+ * @returns {boolean}
+ */
+export function isOurElectronNodeCommandLine(cmdLine) {
+  if (!cmdLine) {
+    return false;
+  }
+  const lower = String(cmdLine).toLowerCase();
+  if (lower.includes('--type=') || lower.includes('--remote-debugging-port')) {
+    return false;
+  }
+  const hasMainEntry = /(?:^|[\s"'\\/])main\.mjs(?:\s|["']|$)/.test(lower);
+  // 1. 完整路径指向本主题插件 Sidecar（兼容 sidecars/theme/main.mjs 与 sidecar/main.mjs）
+  if (/[\\/]antigravity-theme-dongxuelian[\\/]sidecars?(?:[\\/][^\\/\s"']+)?[\\/]main\.mjs(?:\s|["']|$)/.test(lower)) {
+    return true;
+  }
+  // 2. 带本主题专属标识参数 --dxl-sidecar 的相对路径入口（Antigravity 2.x 以 cwd=sidecars/theme 启动 main.mjs）
+  if (hasMainEntry && /(?:^|\s)--dxl-sidecar(?:\s|$)/.test(lower)) {
+    return true;
+  }
+  // 3. 向后兼容旧版 sidecar.json 已启动的真机 Sidecar（相对 main.mjs + sidecar_sdk + 专属 1/24MB 双堆参数）
+  if (
+    hasMainEntry &&
+    lower.includes('sidecar_sdk/register_loader.js') &&
+    lower.includes('--max-semi-space-size=1') &&
+    lower.includes('--max-old-space-size=24')
+  ) {
+    return true;
+  }
+  // 4. 本主题独立后台守护脚本（要求命令行包含本主题路径特征，或由 Antigravity 宿主以 --daemon 方式拉起）
+  return (
+    /[\\/]bin[\\/]watch\.js(?:\s|["']|$)/.test(lower) &&
+    (lower.includes('dongxuelian') ||
+      lower.includes('主题开发') ||
+      (lower.includes('--daemon') && lower.includes('antigravity')))
+  );
+}
+
+/**
  * 探测指定 PID 的进程类型。
  * @param {number} pid
  * @returns {'node'|'other'|'dead'|'unknown'} `unknown` 表示进程存活但无法确认其映像（探测命令失败或超时）
@@ -338,17 +379,72 @@ export function getNodeProcessStatus(pid) {
         // tasklist 未列出该 PID：进程已退出
         return isProcessAlive(pid) ? 'unknown' : 'dead';
       }
-      return out.toLowerCase().includes('"node.exe"') ? 'node' : 'other';
+      const lower = out.toLowerCase();
+      if (lower.includes('"node.exe"')) {
+        return 'node';
+      }
+      // Antigravity 2.x 通过 agy-node.cmd 以 ELECTRON_RUN_AS_NODE=1 拉起 Sidecar，映像名为 Antigravity.exe/electron.exe
+      if (lower.includes('"antigravity.exe"') || lower.includes('"electron.exe"')) {
+        try {
+          const cmdLine = execFileSync(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue).CommandLine`,
+            ],
+            {
+              encoding: 'utf8',
+              windowsHide: true,
+              timeout: 3000,
+            },
+          ).trim();
+          if (!cmdLine) {
+            return isProcessAlive(pid) ? 'unknown' : 'dead';
+          }
+          return isOurElectronNodeCommandLine(cmdLine) ? 'node' : 'other';
+        } catch {
+          return 'unknown';
+        }
+      }
+      return 'other';
     }
     if (process.platform === 'linux' && existsSync(`/proc/${pid}/comm`)) {
       const comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim().toLowerCase();
-      return comm.startsWith('node') ? 'node' : 'other';
+      if (comm.startsWith('node')) {
+        return 'node';
+      }
+      if (comm.includes('antigravity') || comm.includes('electron')) {
+        try {
+          const cmdLine = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0+/g, ' ').trim();
+          return isOurElectronNodeCommandLine(cmdLine) ? 'node' : 'other';
+        } catch {
+          return 'unknown';
+        }
+      }
+      return 'other';
     }
     const out = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], {
       encoding: 'utf8',
       timeout: 2000,
     });
-    return basename(out.trim()).toLowerCase().startsWith('node') ? 'node' : 'other';
+    const comm = basename(out.trim()).toLowerCase();
+    if (comm.startsWith('node')) {
+      return 'node';
+    }
+    if (comm.includes('antigravity') || comm.includes('electron')) {
+      try {
+        const args = execFileSync('ps', ['-p', String(pid), '-o', 'args='], {
+          encoding: 'utf8',
+          timeout: 2000,
+        }).trim();
+        return isOurElectronNodeCommandLine(args) ? 'node' : 'other';
+      } catch {
+        return 'unknown';
+      }
+    }
+    return 'other';
   } catch {
     return 'unknown';
   }
@@ -396,7 +492,7 @@ export function readLiveWatcherPid(pidFile, { assumeOnUnknown = true } = {}) {
   }
   const status = getNodeProcessStatus(parsedPid);
   if (status === 'dead' || status === 'other') {
-    unlinkQuietly(pidFile);
+    unlinkPidFileIfOwned(pidFile, parsedPid);
     return null;
   }
   if (status === 'unknown' && !assumeOnUnknown) {
@@ -406,29 +502,40 @@ export function readLiveWatcherPid(pidFile, { assumeOnUnknown = true } = {}) {
 }
 
 export function tryStopWatcherByPidFile(pidFile, logger) {
-  // 发送终止信号前必须确认是 Node 进程：无法确认时宁可不杀，避免误伤复用 PID 的其他程序
+  // 发送终止信号前必须确认是 Node/本主题 Sidecar 进程：无法确认时宁可不杀，避免误伤复用 PID 的其他程序
   const pid = readLiveWatcherPid(pidFile, { assumeOnUnknown: false });
   if (!pid) {
+    let unverifiedPid = null;
     if (existsSync(pidFile)) {
+      try {
+        const candidate = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+        if (Number.isInteger(candidate) && candidate > 0 && isProcessAlive(candidate)) {
+          unverifiedPid = candidate;
+        }
+      } catch {
+        // 忽略读取异常
+      }
       logger?.warn?.('[冬雪莲] 无法确认 .watch.pid 记录的进程身份，已跳过停止操作。');
     }
-    return { signaled: false, pid: null };
+    return { signaled: false, pid: unverifiedPid, unverifiedAlive: Boolean(unverifiedPid) };
   }
   let signaled = false;
-  // 主动停止前先清理 PID 文件，通知外层 VBScript 守候进程正常退出而不是触发崩溃复活
-  unlinkQuietly(pidFile);
+  // 仅当 PID 文件仍归属该 PID 时才清理并发送停止信号，防止并发新实例覆写后被误删或误杀
+  if (!unlinkPidFileIfOwned(pidFile, pid)) {
+    return { signaled: false, pid: null, unverifiedAlive: false };
+  }
   try {
-    if (pid !== process.pid) {
+    if (pid !== process.pid && getNodeProcessStatus(pid) === 'node') {
       process.kill(pid, 'SIGTERM');
       signaled = true;
       logger?.log?.(`[冬雪莲] 已向监听进程 (PID ${pid}) 发送停止信号。`);
     }
   } catch (err) {
     if (err?.code === 'ESRCH') {
-      unlinkQuietly(pidFile);
+      unlinkPidFileIfOwned(pidFile, pid);
     }
   }
-  return { signaled, pid };
+  return { signaled, pid, unverifiedAlive: false };
 }
 
 export function cleanupExitedPidFile(pidFile, pid) {
@@ -436,7 +543,7 @@ export function cleanupExitedPidFile(pidFile, pid) {
     return;
   }
   if (!isProcessAlive(pid)) {
-    unlinkQuietly(pidFile);
+    unlinkPidFileIfOwned(pidFile, pid);
   }
 }
 
@@ -565,6 +672,7 @@ export async function startWatch(options = {}) {
   let portTimer = null;
   let retryTimer = null;
   let pageRetryTimer = null;
+  let detachRetryTimer = null;
   let pageRetryAttempt = 0;
   let reconnectTimer = null;
   const PORT_READY_BACKOFF_MS = [40, 100, 250, 600, 1500];
@@ -613,6 +721,7 @@ export async function startWatch(options = {}) {
           'Page.addScriptToEvaluateOnNewDocument', '{"source":' + escapedScript + '}',
         );
         entry.scriptId = registered?.identifier ?? null;
+        entry.docScriptFailed = !entry.scriptId;
         await entry.session.evaluateRaw(escapedScript);
         entry.payloadVersion = payloadVersion;
         updated += 1;
@@ -667,7 +776,12 @@ export async function startWatch(options = {}) {
       const onTargetUpdate = (detail) => {
         if (stopped) return;
         const info = detail?.targetInfo;
-        if (info?.type === 'page' && isAntigravityAppUrl(info.url) && !attached.has(info.targetId)) {
+        const existing = info?.targetId ? attached.get(info.targetId) : null;
+        if (
+          info?.type === 'page' &&
+          isAntigravityAppUrl(info.url) &&
+          (!existing || existing.docScriptFailed)
+        ) {
           void syncNow();
         }
       };
@@ -686,12 +800,12 @@ export async function startWatch(options = {}) {
           browserSession = null;
           browserEndpointKey = null;
         }
-        // 已建立长连接后断开（例如客户端瞬间重启），安排一次单次重连探测，不使用周期轮询
+        // 已建立长连接后断开（例如客户端瞬间重启），触发有界退避重连，不使用无限周期轮询
         if (discoveryReady && !stopped) {
           clearTimeout(reconnectTimer);
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
-            if (!stopped) void syncNow();
+            if (!stopped) void syncPortWithBackoff(0);
           }, 250);
         }
       });
@@ -743,8 +857,14 @@ export async function startWatch(options = {}) {
       waitErrorLogged = false;
 
       const discovery = ensureBrowserDiscovery(targetPort, browserWsPath).catch(() => {});
+      const needDocRetry = [];
+      for (const [pageId, entry] of attached.entries()) {
+        if (entry.docScriptFailed && !entry.session.closed) {
+          needDocRetry.push([pageId, entry]);
+        }
+      }
       const unattached = pages.filter((page) => !attached.has(page.id));
-      if (!stopped && unattached.length > 0) {
+      if (!stopped && (unattached.length > 0 || needDocRetry.length > 0)) {
         let fastScript = '';
         let fastFingerprint;
         let fullPayloadPromise = null;
@@ -825,10 +945,24 @@ export async function startWatch(options = {}) {
           };
           try {
             await session.connect();
-            if (stopped) {
+            if (stopped || session.closed) {
+              if (!stopped) hadPageFailure = true;
               await session.close().catch(() => {});
               return;
             }
+            let registeredEntry = null;
+            session.on('close', () => {
+              const removed = registeredEntry && attached.get(page.id) === registeredEntry
+                ? attached.delete(page.id)
+                : false;
+              // 与失败重试退避定时器分离，避免同轮其他页面挂载成功清掉已挂载页的断连补挂
+              if (removed && !stopped && !detachRetryTimer) {
+                detachRetryTimer = setTimeout(() => {
+                  detachRetryTimer = null;
+                  if (!stopped) void syncNow();
+                }, 250);
+              }
+            });
             if (escapedFastScript) {
               const runFast = session.evaluateRaw
                 ? session.evaluateRaw(escapedFastScript)
@@ -837,14 +971,16 @@ export async function startWatch(options = {}) {
               if (fastRes?.fastPainted) {
                 fastAppliedOnPage = true;
               }
-              if (stopped) {
+              if (stopped || session.closed) {
+                if (!stopped) hadPageFailure = true;
                 await rollbackFastIfOwned();
                 await session.close().catch(() => {});
                 return;
               }
             }
             const full = await getFullPayload();
-            if (stopped) {
+            if (stopped || session.closed) {
+              if (!stopped) hadPageFailure = true;
               await rollbackFastIfOwned();
               await session.close().catch(() => {});
               return;
@@ -857,23 +993,40 @@ export async function startWatch(options = {}) {
               scheduleRegister,
             });
             fastAppliedOnPage = false;
-            if (stopped) {
+            if (stopped || session.closed) {
               await session.close().catch(() => {});
+              if (!stopped && !detachRetryTimer) {
+                detachRetryTimer = setTimeout(() => {
+                  detachRetryTimer = null;
+                  if (!stopped) void syncNow();
+                }, 250);
+              }
               return;
             }
-            session.on('close', () => {
-              attached.delete(page.id);
-            });
             const entry = {
               session,
               scriptId,
               registerPromise: null,
+              docScriptFailed: false,
               title: page.title || '',
               payloadVersion: versionAtInject,
             };
+            registeredEntry = entry;
             if (registerPromise) {
-              entry.registerPromise = registerPromise.then((id) => {
+              entry.registerPromise = registerPromise.then(async (id) => {
+                if (!id && !stopped && attached.get(page.id) === entry && !session.closed) {
+                  // 首次异步预注册失败时补试一次，防止刷新后静默丢失主题
+                  try {
+                    const retryReg = session.sendRaw
+                      ? await session.sendRaw('Page.addScriptToEvaluateOnNewDocument', '{"source":' + full.escapedScript + '}')
+                      : await session.send('Page.addScriptToEvaluateOnNewDocument', { source: full.script });
+                    id = retryReg?.identifier ?? null;
+                  } catch {
+                    logger.warn(`[冬雪莲] 页面新文档预注册失败（${page.title || page.id}），刷新后将由监听重新补注。`);
+                  }
+                }
                 entry.scriptId = id;
+                entry.docScriptFailed = !id && !stopped && !session.closed;
                 entry.registerPromise = null;
                 return id;
               });
@@ -892,6 +1045,31 @@ export async function startWatch(options = {}) {
             pendingPageIds.delete(page.id);
           }
         });
+        if (!stopped && needDocRetry.length > 0) {
+          const fullForRetry = await getFullPayload().catch(() => null);
+          if (fullForRetry) {
+            await mapWithConcurrency(needDocRetry, 4, async ([pageId, entry]) => {
+              if (stopped || attached.get(pageId) !== entry || entry.session.closed) return;
+              try {
+                const retryReg = entry.session.sendRaw
+                  ? await entry.session.sendRaw('Page.addScriptToEvaluateOnNewDocument', '{"source":' + fullForRetry.escapedScript + '}')
+                  : await entry.session.send('Page.addScriptToEvaluateOnNewDocument', { source: fullForRetry.script });
+                if (retryReg?.identifier) {
+                  entry.scriptId = retryReg.identifier;
+                  // 补注当前文档，避免在预注册缺失期间已完成刷新的页面停留在无主题状态
+                  if (entry.session.evaluateRaw) {
+                    await entry.session.evaluateRaw(fullForRetry.escapedScript);
+                  } else {
+                    await entry.session.evaluate(fullForRetry.script);
+                  }
+                  entry.docScriptFailed = false;
+                }
+              } catch {
+                // 下次目标变化或同步时再补试
+              }
+            });
+          }
+        }
         if (hadPageFailure && !stopped) {
           if (pageRetryAttempt < 3 && !pageRetryTimer) {
             const delayMs = 250 * 2 ** pageRetryAttempt;
@@ -1187,6 +1365,7 @@ export async function startWatch(options = {}) {
     clearTimeout(portTimer);
     clearTimeout(retryTimer);
     clearTimeout(pageRetryTimer);
+    clearTimeout(detachRetryTimer);
     clearTimeout(reconnectTimer);
     for (const watcher of fsWatchers) {
       try {
@@ -1202,9 +1381,28 @@ export async function startWatch(options = {}) {
       browserSession = null;
       browserEndpointKey = null;
     }
-    for (const entry of attached.values()) {
-      await entry.session.close().catch(() => {});
-    }
+    await Promise.allSettled(
+      Array.from(attached.values()).map(async (entry) => {
+        try {
+          if (entry.registerPromise) {
+            await Promise.race([
+              entry.registerPromise,
+              new Promise((r) => setTimeout(r, 300)),
+            ]);
+          }
+          if (entry.scriptId && !entry.session.closed) {
+            await Promise.race([
+              entry.session
+                .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.scriptId })
+                .catch(() => {}),
+              new Promise((r) => setTimeout(r, 300)),
+            ]);
+          }
+        } finally {
+          await entry.session.close().catch(() => {});
+        }
+      }),
+    );
     attached.clear();
     unlinkPidFileIfOwned(pidFile);
   };

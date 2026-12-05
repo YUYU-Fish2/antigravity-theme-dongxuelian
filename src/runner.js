@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildFastCss, buildThemeCss, loadThemeAssets } from './assets.js';
@@ -237,15 +237,39 @@ export async function removeOnce(options = {}) {
   } = options;
 
   const { signaled: stoppedWatcher, pid: watcherPid } = tryStopWatcherByPidFile(pidFile, logger);
-  if (stoppedWatcher) {
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 150));
+  let watcherStillRunning = false;
+  if (stoppedWatcher && watcherPid) {
+    const deadline = Date.now() + 1200;
+    while (isProcessAlive(watcherPid) && Date.now() < deadline) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 40));
+    }
+    watcherStillRunning = isProcessAlive(watcherPid);
+    if (watcherStillRunning) {
+      logger.warn(`[冬雪莲] 警告：监听守护进程 (PID ${watcherPid}) 在 1200ms 内尚未退出。`);
+    }
     cleanupExitedPidFile(pidFile, watcherPid);
+  }
+
+  let effectivePort = port;
+  if (effectivePort === undefined) {
+    try {
+      const statePath = join(resolvedRoot, '.runtime', 'install-state.json');
+      if (existsSync(statePath)) {
+        const state = JSON.parse(readFileSync(statePath, 'utf8'));
+        const savedPortNum = Number(state?.options?.port);
+        if (Number.isInteger(savedPortNum) && savedPortNum >= 1 && savedPortNum <= 65535) {
+          effectivePort = savedPortNum;
+        }
+      }
+    } catch {
+      // 忽略状态文件读取异常，继续回退到 DevToolsActivePort
+    }
   }
 
   let targetPort;
   let pages;
   try {
-    targetPort = readPort(portFile, { port });
+    targetPort = readPort(portFile, { port: effectivePort });
     pages = await listPages(targetPort, { fetchImpl, timeoutMs });
   } catch (err) {
     logger.log(`[冬雪莲] 未检测到运行中的 Antigravity CDP 实例（${err.message}），无需移除。`);

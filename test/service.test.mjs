@@ -958,3 +958,51 @@ test('回归测试：Linux .desktop Exec= 严格转义特殊字符，watchLoop -
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('审计回归：uninstallTheme 未传 --port 时自动读取 install-state.json 中保存的自定义端口并清理页面', async () => {
+  const tempRoot = createIsolatedRepoCopy('dxl-uninstall-port-fallback-');
+  const mockExec = createWindowsExecMock();
+  const cdp = await startMockCdpServer();
+  const logger = { log() {}, warn() {}, error() {} };
+  const testEnv = { ...process.env, USERDOMAIN: 'TESTPC', USERNAME: 'Tester' };
+  const fakePid = 434343;
+
+  try {
+    await installTheme({
+      rootDir: tempRoot,
+      port: cdp.port,
+      portFile: join(tempRoot, 'missing-DevToolsActivePort'),
+      platform: 'win32',
+      env: testEnv,
+      home: tempRoot,
+      execFileImpl: mockExec.execFileImpl,
+      spawnImpl: () => ({ pid: fakePid, unref() {} }),
+      isAliveImpl: (pid) => pid === fakePid,
+      logger,
+      settleDelayMs: 10,
+      startupTimeoutMs: 500,
+    });
+
+    const callsBefore = cdp.calls.length;
+    const uninstallRes = await uninstallTheme({
+      rootDir: tempRoot,
+      // 故意不传 port，且 portFile 指向不存在的文件，验证自动回退到 install-state.json 的端口
+      portFile: join(tempRoot, 'missing-DevToolsActivePort'),
+      platform: 'win32',
+      env: testEnv,
+      home: tempRoot,
+      execFileImpl: mockExec.execFileImpl,
+      logger,
+    });
+    assert.equal(uninstallRes.uninstalled, true);
+    assert.equal(uninstallRes.running, true, '无参 uninstallTheme 应回退读取已保存端口连接 CDP');
+    assert.equal(uninstallRes.port, cdp.port);
+    assert.ok(
+      cdp.calls.slice(callsBefore).some((c) => c.method === 'Runtime.evaluate'),
+      '应通过回退端口执行页面清理脚本',
+    );
+  } finally {
+    await cdp.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});

@@ -341,9 +341,14 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
   let snowCtrl = CFG.enableSnow && typeof createSnowController === 'function' ? createSnowController() : null;
   let restoredI18nBody = null;
   CFG.i18nDict = null;
-  const cssSig = CFG.version + ':' + CFG.cssText.length;
+  let cssHash = 2166136261;
+  for (let i = 0; i < CFG.cssText.length; i++) {
+    cssHash ^= CFG.cssText.charCodeAt(i);
+    cssHash = Math.imul(cssHash, 16777619);
+  }
+  const cssSig = CFG.version + ':' + CFG.cssText.length + ':' + (cssHash >>> 0).toString(16);
   const readingUriMatch = CFG.cssText.match(/--dxl-reading-image\\s*:\\s*url\\((["']?)(data:image\\/[^"')]+)\\1\\)/);
-  const readingUri = readingUriMatch ? readingUriMatch[2] : '';
+  let readingUri = readingUriMatch ? readingUriMatch[2] : '';
   let cachedStage = null;
   let cachedAvatar = null;
   let cachedAvatarInPrimary = false;
@@ -459,6 +464,7 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
       if (settled || gen !== artRevealGen) return;
       settled = true;
       artDecodeInFlight = false;
+      readingUri = '';
       clearArtTimers();
       const rootEl = document.documentElement;
       if (!rootEl) return;
@@ -821,12 +827,19 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
 
   const shouldScheduleForMutations = (mutations) => {
     if (!Array.isArray(mutations) || mutations.length === 0) return true;
-    const stableTheme =
-      isLightTheme() &&
-      cachedStage &&
-      cachedStage.isConnected &&
-      (!CFG.enableAvatar || (cachedAvatar && cachedAvatar.isConnected)) &&
-      (!snowCtrl || snowCtrl.isHealthy());
+    let stableTheme = null;
+    const isStableTheme = () => {
+      if (stableTheme === null) {
+        stableTheme = Boolean(
+          isLightTheme() &&
+            cachedStage &&
+            cachedStage.isConnected &&
+            (!CFG.enableAvatar || (cachedAvatar && cachedAvatar.isConnected)) &&
+            (!snowCtrl || snowCtrl.isHealthy()),
+        );
+      }
+      return stableTheme;
+    };
     for (let i = 0; i < mutations.length; i++) {
       const m = mutations[i];
       if (!m) continue;
@@ -834,6 +847,8 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
         if (
           m.target === document.body ||
           m.attributeName === 'data-browser-hole' ||
+          m.attributeName === 'data-has-browser-hole' ||
+          m.attributeName === 'data-has-drawer-browser-hole' ||
           m.attributeName === 'contenteditable'
         ) {
           return true;
@@ -842,11 +857,11 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
       }
       if (m.type === 'childList') {
         if (
-          stableTheme &&
           m.target &&
           m.target.nodeType === 1 &&
           m.target.closest &&
-          m.target.closest('[data-dxl-reading-track="true"]')
+          m.target.closest('[data-dxl-reading-track="true"]') &&
+          isStableTheme()
         ) {
           continue;
         }
@@ -894,7 +909,7 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['class', 'data-browser-hole', 'contenteditable'],
+        attributeFilter: ['class', 'data-browser-hole', 'data-has-browser-hole', 'data-has-drawer-browser-hole', 'contenteditable'],
       });
       observedTarget = target;
     }

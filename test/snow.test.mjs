@@ -12,8 +12,12 @@ import { MockElement, createMockAntigravityPage } from './helpers/mock-dom.mjs';
 
 const ROOT = new URL('../', import.meta.url);
 
-function createFake2dContext(counters) {
+function createFake2dContext(counters, perCanvas = null) {
   const grad = { addColorStop() {} };
+  const inc = (key) => {
+    counters[key] = (counters[key] || 0) + 1;
+    if (perCanvas) perCanvas[key] = (perCanvas[key] || 0) + 1;
+  };
   return {
     lineCap: 'butt',
     lineJoin: 'miter',
@@ -24,30 +28,40 @@ function createFake2dContext(counters) {
     shadowColor: '',
     shadowBlur: 0,
     shadowOffsetY: 0,
-    setTransform() {},
-    clearRect() {
-      counters.clearRect += 1;
+    setTransform() {
+      inc('setTransform');
     },
-    save() {},
-    restore() {},
+    clearRect() {
+      inc('clearRect');
+    },
+    save() {
+      inc('save');
+    },
+    restore() {
+      inc('restore');
+    },
     translate() {},
     rotate() {},
     scale() {},
     beginPath() {},
     closePath() {},
     moveTo() {},
-    lineTo() {},
-    arc() {},
+    lineTo() {
+      inc('lineTo');
+    },
+    arc() {
+      inc('arc');
+    },
     ellipse() {},
     clip() {},
     fill() {
-      counters.fill += 1;
+      inc('fill');
     },
     stroke() {
-      counters.stroke += 1;
+      inc('stroke');
     },
     drawImage() {
-      counters.drawImage += 1;
+      inc('drawImage');
     },
     createRadialGradient() {
       return grad;
@@ -59,18 +73,20 @@ function createFake2dContext(counters) {
 }
 
 /**
- * 构建带 Canvas 2D、异步 rAF 队列、ResizeObserver 与事件总线的隔离沙箱，
- * 用于完整验证 `createSnowController` 的生命周期、休眠、React 重挂与彻底卸载。
+ * 构建带 Canvas 2D、异步 rAF 队列、ResizeObserver、IntersectionObserver 与事件总线的隔离沙箱，
+ * 用于完整验证 `createSnowController` 的生命周期、极致降占用、休眠、React 重挂与彻底卸载。
  */
 function createSnowHarness({ light = true, reducedMotion = false, focused = true } = {}) {
-  const counters = { clearRect: 0, fill: 0, stroke: 0, drawImage: 0 };
+  const counters = { clearRect: 0, fill: 0, stroke: 0, drawImage: 0, save: 0, restore: 0, setTransform: 0, lineTo: 0, arc: 0 };
   const docListeners = new Map();
   const winListeners = new Map();
   const resizeObservers = [];
+  const intersectionObservers = [];
   const rafQueue = new Map();
   let nextRafId = 1;
   let mqReduced = reducedMotion;
   const mqListeners = new Set();
+  let fakeNow = 1000;
 
   const attachEventBus = (map) => ({
     addEventListener(type, fn) {
@@ -97,6 +113,7 @@ function createSnowHarness({ light = true, reducedMotion = false, focused = true
       this._rect = { left: 0, top: 0, width: 1200, height: 860 };
       this._listeners = new Map();
       this._ctx = null;
+      this._ctxCounters = { clearRect: 0, fill: 0, stroke: 0, drawImage: 0, save: 0, restore: 0, setTransform: 0, lineTo: 0, arc: 0 };
     }
 
     getBoundingClientRect() {
@@ -105,7 +122,7 @@ function createSnowHarness({ light = true, reducedMotion = false, focused = true
 
     getContext(kind) {
       if (this.tagName !== 'CANVAS' || kind !== '2d') return null;
-      if (!this._ctx) this._ctx = createFake2dContext(counters);
+      if (!this._ctx) this._ctx = createFake2dContext(counters, this._ctxCounters);
       return this._ctx;
     }
 
@@ -164,6 +181,34 @@ function createSnowHarness({ light = true, reducedMotion = false, focused = true
     }
   }
 
+  class FakeIntersectionObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.targets = new Set();
+      this.disconnected = false;
+      intersectionObservers.push(this);
+    }
+
+    observe(el) {
+      this.targets.add(el);
+    }
+
+    unobserve(el) {
+      this.targets.delete(el);
+    }
+
+    disconnect() {
+      this.targets.clear();
+      this.disconnected = true;
+    }
+
+    trigger(isIntersecting) {
+      for (const target of this.targets) {
+        this.cb([{ target, isIntersecting }]);
+      }
+    }
+  }
+
   const documentObj = {
     hidden: false,
     documentElement: docEl,
@@ -218,6 +263,8 @@ function createSnowHarness({ light = true, reducedMotion = false, focused = true
     window: windowObj,
     document: documentObj,
     ResizeObserver: FakeResizeObserver,
+    IntersectionObserver: FakeIntersectionObserver,
+    performance: { now: () => fakeNow },
     requestAnimationFrame: windowObj.requestAnimationFrame,
     cancelAnimationFrame: windowObj.cancelAnimationFrame,
     Float32Array,
@@ -230,6 +277,7 @@ function createSnowHarness({ light = true, reducedMotion = false, focused = true
   const factory = vm.runInContext(`(${createSnowController.toString()})`, sandbox);
 
   const stepRaf = (ts) => {
+    fakeNow = ts;
     const entries = Array.from(rafQueue.entries());
     rafQueue.clear();
     for (const [, cb] of entries) {
@@ -244,6 +292,7 @@ function createSnowHarness({ light = true, reducedMotion = false, focused = true
     elements: { docEl, body, stage, composer, card, editor },
     counters,
     resizeObservers,
+    intersectionObservers,
     rafQueue,
     docListeners,
     winListeners,
@@ -251,6 +300,9 @@ function createSnowHarness({ light = true, reducedMotion = false, focused = true
     docBus,
     winBus,
     stepRaf,
+    setNow(val) {
+      fakeNow = val;
+    },
     setReducedMotion(val) {
       mqReduced = Boolean(val);
       for (const fn of Array.from(mqListeners)) fn();
@@ -460,4 +512,135 @@ test('buildInjectScript、--no-snow、CSS 作用域、缓存指纹、Sidecar 面
   assert.ok(buildPluginPanelHtml().includes('id="opt-snow"'), 'Sidecar 面板应包含微雪开关');
   const sidecarSrc = buildSidecarEntrySource();
   assert.ok(sidecarSrc.includes('snow: s.snow !== false') && sidecarSrc.includes("['avatar', 'shift', 'i18n', 'snow']"));
+});
+
+test('极致降占用回归：局部前景画布、DPR 1.5 封顶、动态帧率与零 save/restore、静止雪脊 0 重绘、隐藏释放显存及遮挡休眠', async () => {
+  const h = createSnowHarness({ light: true, reducedMotion: false });
+  const ctrl = h.factory({ hiddenReleaseMs: 30 });
+  ctrl.sync({ stageEl: h.elements.stage });
+
+  const stageCv = h.document.querySelector('canvas[data-dxl-snow="stage"]');
+  const foreCv = h.document.querySelector('canvas[data-dxl-snow="stage-fore"]');
+  const composerCv = h.document.querySelector('canvas[data-dxl-snow="composer"]');
+  const frostCv = h.document.querySelector('canvas[data-dxl-snow="frost"]');
+  assert.ok(stageCv && foreCv && composerCv && frostCv);
+
+  // 1. 舞台 DPR 封顶 1.5，前景仅覆盖右侧立绘区（约 54%），输入框保持 DPR 2 清晰度
+  assert.equal(stageCv.width, Math.round(1208 * 1.5), '舞台背景画布应封顶 DPR 1.5');
+  assert.equal(stageCv.height, Math.round(900 * 1.5));
+  assert.ok(parseInt(foreCv.style.left, 10) > 400, '前景画布应裁剪平移至右侧立绘区');
+  assert.ok(foreCv.width < stageCv.width * 0.65, `前景画布像素宽(${foreCv.width})应显著小于整屏(${stageCv.width})`);
+  assert.equal(composerCv.width, Math.round((612 + 44) * 2), '输入框积雪画布（含左右 22px 溢出边距）应保持 DPR 2 精细度');
+  assert.equal(frostCv.width, Math.round(612 * 2), '输入框边角霜息画布应保持 DPR 2 精细度');
+
+  // 2. 初始化与首帧完成后，每帧动画渲染零 save/restore（全面改用 setTransform）
+  h.stepRaf(1000);
+  const saveAfterInit = h.counters.save;
+  const restoreAfterInit = h.counters.restore;
+  const setTransformAfterInit = h.counters.setTransform;
+
+  // 3. 静止雪脊缓存命中：继续步进多帧静谧飘雪，输入框雪脊画布 0 重绘且动画帧零 save/restore
+  const ridgeClearBefore = composerCv._ctxCounters.clearRect;
+  const ridgeFillBefore = composerCv._ctxCounters.fill;
+  const ridgeStrokeBefore = composerCv._ctxCounters.stroke;
+  h.stepRaf(1040);
+  h.stepRaf(1080);
+  h.stepRaf(1120);
+  assert.equal(h.counters.save, saveAfterInit, '每帧飘雪动画渲染不应调用 ctx.save()');
+  assert.equal(h.counters.restore, restoreAfterInit, '每帧飘雪动画渲染不应调用 ctx.restore()');
+  assert.ok(h.counters.setTransform > setTransformAfterInit, '每帧应使用 setTransform 进行 2D 精灵仿射绘制');
+  assert.equal(composerCv._ctxCounters.clearRect, ridgeClearBefore, '雪脊静止时不应触发 clearRect');
+  assert.equal(composerCv._ctxCounters.fill, ridgeFillBefore, '雪脊静止时不应触发 fill 重绘');
+  assert.equal(composerCv._ctxCounters.stroke, ridgeStrokeBefore, '雪脊静止时不应触发 stroke 重绘');
+
+  // 4. 静谧态默认 ~30fps（33.2ms 节流）；鼠标拂动瞬间升频 60fps（16.4ms），静止 >280ms 自动降回 30fps
+  const drawsBeforeThrottle = h.counters.drawImage;
+  h.stepRaf(1144); // 间隔 24ms < 33.2ms -> 静谧态跳过
+  assert.equal(h.counters.drawImage, drawsBeforeThrottle, '静谧态 24ms 间隔应被 30fps 节流跳过');
+  h.stepRaf(1156); // 距上次绘制 36ms >= 33.2ms -> 绘制
+  assert.ok(h.counters.drawImage > drawsBeforeThrottle, '静谧态超过 33.2ms 应正常绘制');
+
+  // 派发快速指针移动进入交互态（拂动窗口 280ms）
+  h.setNow(1160);
+  h.winBus.dispatch('pointermove', { clientX: 520, clientY: 730 });
+  h.setNow(1164);
+  h.winBus.dispatch('pointermove', { clientX: 540, clientY: 730 });
+  const drawsAtMotionStart = h.counters.drawImage;
+  h.stepRaf(1176); // 距 1156 仅 20ms >= 16.4ms -> 交互 60fps 应立刻绘制
+  assert.ok(h.counters.drawImage > drawsAtMotionStart, '交互拂雪瞬间应自动升频至 60fps');
+
+  // 静止超过 280ms 且雪脊/扬雪自然回稳后自动降回 30fps
+  for (let ts = 1220; ts <= 2600; ts += 60) {
+    h.stepRaf(ts);
+  }
+  const drawsAfterSettle = h.counters.drawImage;
+  h.stepRaf(2624); // 间隔 24ms < 33.2ms -> 已退回静谧 30fps
+  assert.equal(h.counters.drawImage, drawsAfterSettle, '鼠标静止且雪脊稳定后应自动退回 30fps 节流');
+
+  // 5. IntersectionObserver 舞台遮挡休眠与恢复
+  assert.ok(h.intersectionObservers.length > 0, '应为舞台挂载 IntersectionObserver');
+  h.intersectionObservers[0].trigger(false);
+  assert.equal(ctrl.isRunning(), false, '舞台不可见时必须自动暂停 rAF');
+  h.intersectionObservers[0].trigger(true);
+  assert.equal(ctrl.isRunning(), true, '舞台恢复可见时应自动恢复 rAF');
+
+  // 6. document.hidden 超时后释放全部 4 张 Canvas 后备显存为 0x0，恢复可见后立即重建
+  h.document.hidden = true;
+  h.docBus.dispatch('visibilitychange');
+  assert.equal(ctrl.isRunning(), false);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(stageCv.width, 0, '后台隐藏超时后应将 stage 画布收缩为 0x0 释放显存');
+  assert.equal(foreCv.width, 0, '后台隐藏超时后应将 stage-fore 画布收缩为 0x0 释放显存');
+  assert.equal(composerCv.width, 0, '后台隐藏超时后应将 composer 画布收缩为 0x0 释放显存');
+  assert.equal(frostCv.width, 0, '后台隐藏超时后应将 frost 画布收缩为 0x0 释放显存');
+
+  // 后台持续隐藏期间若触发 DOM 同步，绝不得把已释放的 0x0 画布重新分配回显存
+  ctrl.sync({ stageEl: h.elements.stage });
+  assert.equal(stageCv.width, 0, 'document.hidden 期间再次 sync 不得重新分配 stage 显存');
+  assert.equal(composerCv.width, 0, 'document.hidden 期间再次 sync 不得重新分配 composer 显存');
+
+  h.document.hidden = false;
+  h.docBus.dispatch('visibilitychange');
+  assert.equal(stageCv.width, Math.round(1208 * 1.5), '恢复可见后应立即重建画布尺寸');
+  assert.equal(ctrl.isRunning(), true);
+
+  // 7. isHealthy 补检 foreSurf 脱离 DOM
+  foreCv.remove();
+  assert.equal(ctrl.isHealthy(), false, 'stage-fore 画布被移除后 isHealthy 必须返回 false');
+  ctrl.sync({ stageEl: h.elements.stage });
+  assert.equal(ctrl.isHealthy(), true);
+
+  // 8. reducedMotion 下连续无变更 sync() 不触发冗余重绘；失焦期间文本变化后重聚焦应同步融雪并重绘霜纹
+  h.setReducedMotion(true);
+  const drawsInReduced = h.counters.drawImage;
+  for (let i = 0; i < 5; i++) {
+    ctrl.sync({ stageEl: h.elements.stage });
+  }
+  assert.equal(h.counters.drawImage, drawsInReduced, 'reducedMotion 下无变更 sync() 不得重复重绘');
+
+  const frostClearsBeforeBlur = frostCv._ctxCounters.clearRect;
+  h.winBus.dispatch('blur');
+  h.elements.editor.textContent = '这是失焦期间新输入的较长测试内容用于验证聚焦同步融雪状态';
+  for (const fn of h.elements.editor._listeners.get('input') || []) fn({ type: 'input' });
+  h.winBus.dispatch('focus');
+  assert.ok(frostCv._ctxCounters.clearRect > frostClearsBeforeBlur, 'reducedMotion 下失焦编辑后重新聚焦应同步融雪并重绘霜纹');
+
+  // 9. 输入框纯位置移动（尺寸不变）后 sync() 应刷新坐标缓存，在新位置拂雪仍能触发雪脊重绘
+  h.setReducedMotion(false);
+  h.stepRaf(2700);
+  const origComposerRect = { ...h.elements.composer._rect };
+  h.elements.composer._rect = { ...origComposerRect, top: 580 };
+  ctrl.sync({ stageEl: h.elements.stage });
+  h.stepRaf(2740);
+  const ridgeClearsBeforeShiftBrush = composerCv._ctxCounters.clearRect;
+  h.setNow(2760);
+  h.winBus.dispatch('pointermove', { clientX: 460, clientY: 576, pointerId: 1 });
+  h.setNow(2772);
+  h.winBus.dispatch('pointermove', { clientX: 520, clientY: 576, pointerId: 1 });
+  h.stepRaf(2780);
+  assert.ok(composerCv._ctxCounters.clearRect > ridgeClearsBeforeShiftBrush, '输入框纯平移后在新位置拂雪应正常触发雪脊重绘');
+  h.elements.composer._rect = origComposerRect;
+
+  ctrl.destroy();
+  assert.ok(h.intersectionObservers.every((io) => io.disconnected), 'destroy 后全部 IntersectionObserver 必须断开');
 });

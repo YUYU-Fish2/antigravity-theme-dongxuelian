@@ -1174,8 +1174,9 @@ html:not([data-dxl-snow="off"]) body.theme-light canvas[data-dxl-snow="stage"] {
 }
 
 html:not([data-dxl-snow="off"]) body.theme-light canvas[data-dxl-snow="stage-fore"] {
-  inset: 0;
-  width: 100%;
+  top: 0;
+  bottom: 0;
+  right: 0;
   height: 100%;
   z-index: 3;
 }

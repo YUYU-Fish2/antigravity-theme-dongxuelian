@@ -273,7 +273,7 @@ export function createI18nController(dict, version, restoreDomFn) {
   const CONTAINER_EXCLUDE_SELECTOR =
     'code, pre, kbd, samp, style, script, noscript, [data-markdown-root], .md-divider-spacing, [data-testid="user-message-content"], .agy-user-bubble, .monaco-editor, .monaco-diff-editor, .xterm, [class*="onyx-key"], .prose, .markdown, [class*="chat-message"], [class*="group/file-title"], [data-testid^="conversation-row-"] a[href^="/c/"], [data-testid^="conversation-row-"] span.truncate, a[data-testid="breadcrumb-segment"][href^="/c/"], .msg-body, #raw, [data-testid="swarm-raw"], #swarm-title, #ag-live-metrics-pill, #ag-live-metrics-tooltip, [data-ag-pulse-bar], [id^="ag-pulse-"], [data-testid="file-tree-node-icon"] + *, [data-testid="file-title-name"], [data-testid="entity-pill"], [data-testid="branch-option"], [data-testid="branch-pill-label"], [data-testid="branch-repo-label"], [data-testid="live-transcript"], [data-testid="voice-user-message"], [data-testid="live-user-turn"], [data-testid="transcript-line-text"], [data-testid="voice-transcript-summary-lead"], [data-testid="voice-transcript-summary-point"], [data-testid="side-question-followup-user"], [data-testid="side-question-tab-header-name"], [data-testid="subagent-tab-header-title"], [data-testid="coordinator-card-title"], [data-testid="coordinator-card-latest-line"], [data-testid="coordinator-hover-card-title"], [data-testid="coordinator-hover-card-description"], [data-testid="sidebar-agent-hover-card-title"], [data-testid="sidebar-agent-hover-card-description"], [data-testid="automation-name"], [data-testid="automation-error"], [data-testid="automation-last-run-error"], [data-testid="comment-card-text"], [data-testid="pill-comment-anchor-text"], [data-testid="lsp-hover-body"], [data-testid="lsp-hover-signature"], [data-testid="lsp-reference-item"], [data-testid="lsp-hover-tag-name"], [data-testid="webview-download-filename"], [data-testid="background-task-command"], [data-testid="automation-instructions-markdown"], [data-testid="trigger-cel-catalog"] code, [data-testid="trigger-cel-functions"], [data-testid="browser-url-display"], [data-testid="url-security-origin"], [data-testid="url-security-host"], [data-testid="browser-autocomplete-option"], [data-testid="external-link-confirm-uri"], [data-testid="webview-prompt-origin"], [data-testid="webview-prompt-message"], [data-testid="browser-site-data-site"] .truncate, [data-testid="builtin-browser-download-dir-value"], [data-testid="browser-cert-error-code"], [data-testid="terminal-surface"] .xterm, [data-testid="terminal-tab-surface"] .xterm, [data-testid="bottom-terminal-panel-active-shell"], [data-testid^="terminal-cwd-"], [data-testid="setup-script-output"], [data-testid="sidecar-logs-content"] pre, [data-testid^="csv-data-row-"], [data-testid^="csv-header-"], [data-testid="pdf-text-layer"], [data-testid="markdown-frontmatter"], [data-testid="planner-response-debug-error"], [data-testid="ssh-host-project-item"], [data-testid="ssh-config-file-name"], [data-testid="project-selector-item"] .truncate, [data-testid="project-selector-github-repo-item"], [data-testid^="github-repo-option-"], [data-testid^="gcp-project-combobox-option-"], [data-testid="jj-worktree-selector-label"], [data-testid="jj-previous-worktree-option"], [data-testid="permission-trigger-command"] .font-mono, [data-testid="declared-permissions-arg"] label, [data-testid="mcp-config-variable"] label, [data-testid="mcp-server-row"] .font-medium, [data-testid="swarm-member-chip"], [data-testid="swarm-member-workspace"], [data-testid="swarm-member-activity"], [data-testid="swarm-running-activity"], [data-testid="agent-message-bubble"], [data-testid="teammate-message-content"], [data-testid="session-speaker-label"], [data-testid="chat-mention-chip"], [data-testid^="chat-mention-option-"] .truncate, [data-testid="session-ref-title"], [data-testid="session-ref-snippet"], [data-testid="session-ref-pill"] .max-w-52.truncate, [data-testid="session-ref-hover-popover"] .border-b > .truncate, [data-testid="session-ref-hover-messages"], [data-testid="session-ref-hover-unavailable"], [data-testid="agent-remote-session-search-result"], [data-testid="agent-remote-session-search-error"] > span.truncate, [data-testid="agent-remote-session-search-older-error"], [data-testid="credential-dotenv-textarea"], [data-testid="credential-host-chips"], [data-testid="chat-credential-card-hosts"], [data-testid^="credential-row-"] .font-medium, [data-testid="chat-credential-card"] .font-medium, [data-testid="delete-credential-modal"] strong, [data-testid="credential-modal-error"], [data-testid="credentials-error-banner"] > div > span + span, [data-testid="feed-card-body"] h3, [data-testid="feed-details"] header h2, [data-testid="feed-details"] header .truncate, [data-testid="feed-card-latest-reply"], [data-testid="feed-card-now-doing"], [data-testid="sidebar-agents-show-item"] .truncate, [data-testid="media-link-preview-tile"] .truncate, [data-testid="plugin-detail-blocked"], [data-testid="session-card-delivery-error"] > span, [data-testid="step-plan-item"], [data-testid="session-live-thinking-body"], [data-testid="ask-question-header-text"], [data-testid="ask-question-option-text"], [data-testid="context-provider-hover-card-title"], [data-testid="context-provider-hover-card-description"], [data-testid="context-provider-hover-card-link"], [data-testid="running-group-title"], [data-testid="doc-row-title"], [data-testid="voice-picker-name"], [data-testid="plugin-detail-footer-author"], [data-testid="session-reaction-reactor-row"], [data-testid="workspace-trust-folder"], [data-testid="live-browser-tab-address"], [data-testid="live-browser-tab"] .truncate, [data-testid="automation-command-text"]';
   const TEXT_EXCLUDE_SELECTOR =
-    `textarea, input, [contenteditable="true"], [data-testid="conversation-navigator-turn"], ${CONTAINER_EXCLUDE_SELECTOR}`;
+    `textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [data-testid="conversation-navigator-turn"], ${CONTAINER_EXCLUDE_SELECTOR}`;
 
   // 客户端权限编辑器在 onBlur 中硬编码校验 aria-label === "Cancel"，必须保持原文
   const SKIP_ARIA_LABEL_VALUES = new Set(['Cancel']);
@@ -599,42 +599,59 @@ export function createI18nController(dict, version, restoreDomFn) {
     return /^[A-Za-z0-9]/.test(noun) ? `${verbZh} ${noun}` : `${verbZh}${noun}`;
   };
 
+  const isEditableAttrValue = (val) => {
+    if (val === null || val === undefined) return false;
+    const low = String(val).toLowerCase();
+    return low === '' || low === 'true' || low === 'plaintext-only';
+  };
+
+  const isEditableHost = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    return Boolean(el.getAttribute && isEditableAttrValue(el.getAttribute('contenteditable')));
+  };
+
+  const isElementEditable = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.isContentEditable === true) return true;
+    return isEditableHost(el);
+  };
+
+  const hasEditableAncestor = (el) => {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      if (isElementEditable(cur)) return true;
+      const ce = cur.getAttribute && cur.getAttribute('contenteditable');
+      if (ce !== null && String(ce).toLowerCase() === 'false') return false;
+    }
+    return false;
+  };
+
+  // 属性翻译例外仅限表单控件与显式可编辑宿主本身，不包含仅继承 isContentEditable 的普通后代节点
   const isFormAttrTarget = (el) =>
     Boolean(
       el &&
         (el.tagName === 'INPUT' ||
           el.tagName === 'TEXTAREA' ||
-          (el.getAttribute &&
-            (el.getAttribute('contenteditable') === 'true' ||
-              el.getAttribute('data-testid') === 'conversation-navigator-turn'))),
+          isEditableHost(el) ||
+          (el.getAttribute && el.getAttribute('data-testid') === 'conversation-navigator-turn')),
     );
 
-  const immutableTextExclCache = new WeakMap();
-  const immutableContainerExclCache = new WeakMap();
-
-  const isExcludedElement = (el, batchSafeSet) => {
+  const isExcludedElement = (el, batchCache) => {
     if (!el || el.nodeType !== 1) return true;
-    if (immutableTextExclCache.get(el) === true) return true;
-    if (batchSafeSet && batchSafeSet.has(el)) return false;
-    if (el.closest && el.closest(TEXT_EXCLUDE_SELECTOR)) {
-      if (el.isConnected) immutableTextExclCache.set(el, true);
-      return true;
-    }
-    if (batchSafeSet) batchSafeSet.add(el);
-    return false;
+    if (batchCache && batchCache.has(el)) return batchCache.get(el);
+    const hit = Boolean((el.closest && el.closest(TEXT_EXCLUDE_SELECTOR)) || hasEditableAncestor(el));
+    if (batchCache) batchCache.set(el, hit);
+    return hit;
   };
 
-  const canTranslateElementAttrs = (el, batchSafeSet) => {
+  const canTranslateElementAttrs = (el, batchCache) => {
     if (!el || el.nodeType !== 1) return false;
     if (isFormAttrTarget(el)) {
-      if (immutableContainerExclCache.get(el) === true) return false;
       if (el.closest && el.closest(CONTAINER_EXCLUDE_SELECTOR)) {
-        if (el.isConnected) immutableContainerExclCache.set(el, true);
         return false;
       }
       return true;
     }
-    return !isExcludedElement(el, batchSafeSet);
+    return !isExcludedElement(el, batchCache);
   };
 
   const isInHeaderOrBreadcrumb = (el) =>
@@ -642,10 +659,62 @@ export function createI18nController(dict, version, restoreDomFn) {
 
   const replaceTrimmed = (raw, trimmed, next) => (raw === trimmed ? next : raw.replace(trimmed, () => next));
 
-  const matchRuleList = (trimmed, rules) => {
+  const hasTopLevelPipe = (src) => {
+    let depth = 0;
+    let inClass = false;
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (inClass) {
+        if (ch === ']') inClass = false;
+        continue;
+      }
+      if (ch === '[') inClass = true;
+      else if (ch === '(') depth += 1;
+      else if (ch === ')' && depth > 0) depth -= 1;
+      else if (ch === '|' && depth === 0) return true;
+    }
+    return false;
+  };
+
+  const buildRuleIndex = (rules) => {
+    const byChar = Object.create(null);
+    const wildcard = [];
     for (let i = 0; i < rules.length; i++) {
-      const [re, tpl] = rules[i];
-      if (re.test(trimmed)) return trimmed.replace(re, tpl);
+      const item = [i, rules[i][0], rules[i][1]];
+      const src = rules[i][0].source;
+      const m = !hasTopLevelPipe(src) ? src.match(/^\^([A-Za-z])(?![?*]|\\b|\{0,)/) : null;
+      if (m) {
+        const key = m[1].toUpperCase();
+        if (!byChar[key]) byChar[key] = [];
+        byChar[key].push(item);
+      } else {
+        wildcard.push(item);
+      }
+    }
+    const merged = Object.create(null);
+    for (const key in byChar) {
+      merged[key] = byChar[key].concat(wildcard).sort((a, b) => a[0] - b[0]);
+    }
+    return { merged, wildcard };
+  };
+
+  const matchRuleList = (trimmed, rulesOrIndex) => {
+    if (Array.isArray(rulesOrIndex)) {
+      for (let i = 0; i < rulesOrIndex.length; i++) {
+        const [re, tpl] = rulesOrIndex[i];
+        if (re.test(trimmed)) return trimmed.replace(re, tpl);
+      }
+      return null;
+    }
+    const first = trimmed.charAt(0).toUpperCase();
+    const list = rulesOrIndex.merged[first] || rulesOrIndex.wildcard;
+    for (let i = 0; i < list.length; i++) {
+      const re = list[i][1];
+      if (re.test(trimmed)) return trimmed.replace(re, list[i][2]);
     }
     return null;
   };
@@ -1172,6 +1241,9 @@ export function createI18nController(dict, version, restoreDomFn) {
     [/^(.+?)\s+failed$/i, (_, label) => `${dictLookup(label.trim()) || label.trim()}失败`],
   ];
 
+  const GENERAL_DYNAMIC_INDEX = buildRuleIndex(GENERAL_DYNAMIC_RULES);
+  const ATTR_DYNAMIC_INDEX = buildRuleIndex(ATTR_DYNAMIC_RULES);
+
   const KEY_SHORTCUT_RULES = [
     [RE_KEY_QUEUES_AFTER, '$1 当前轮次结束后排队发送'],
     [RE_KEY_SENDS_IMMEDIATELY, '$1 立即发送'],
@@ -1494,7 +1566,7 @@ export function createI18nController(dict, version, restoreDomFn) {
     }
 
     if (trimmed.length >= 4 && trimmed.length <= 320) {
-      const dynHit = matchRuleList(trimmed, GENERAL_DYNAMIC_RULES);
+      const dynHit = matchRuleList(trimmed, GENERAL_DYNAMIC_INDEX);
       if (dynHit !== null) return replaceTrimmed(raw, trimmed, dynHit);
     }
 
@@ -1590,7 +1662,7 @@ export function createI18nController(dict, version, restoreDomFn) {
     const textHit = computeTextTranslation(atrim, el);
     if (textHit !== null) return textHit;
     if (atrim.length <= 160) {
-      return matchRuleList(atrim, ATTR_DYNAMIC_RULES);
+      return matchRuleList(atrim, ATTR_DYNAMIC_INDEX);
     }
     return null;
   };
@@ -1619,9 +1691,14 @@ export function createI18nController(dict, version, restoreDomFn) {
     const nextVal = computeTextTranslation(origRaw, parent);
     if (nextVal !== null) {
       missTextCache.delete(node);
-      origTextMap.set(node, { origRaw, lastVal: nextVal, ver: VERSION });
+      const nextRec = { origRaw, lastVal: nextVal, ver: VERSION, selfPending: false };
+      origTextMap.set(node, nextRec);
       if (node.nodeValue !== nextVal) {
+        nextRec.selfPending = true;
         node.nodeValue = nextVal;
+        Promise.resolve().then(() => {
+          nextRec.selfPending = false;
+        });
       }
     } else {
       if (rec) {
@@ -1708,11 +1785,57 @@ export function createI18nController(dict, version, restoreDomFn) {
   const REJECT = typeof NodeFilter !== 'undefined' ? NodeFilter.FILTER_REJECT : 2;
   const SKIP = typeof NodeFilter !== 'undefined' ? NodeFilter.FILTER_SKIP : 3;
 
+  const restoreProtectedNode = (rootNode) => {
+    if (!rootNode) return;
+    // 使用显式栈迭代，避免万层深嵌套保护子树递归触发 RangeError
+    const stack = [rootNode];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.nodeType === 3) {
+        const rec = origTextMap.get(node);
+        if (rec) {
+          if (node.nodeValue === rec.lastVal) {
+            node.nodeValue = rec.origRaw;
+          }
+          origTextMap.delete(node);
+        }
+        missTextCache.delete(node);
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      const allowFormAttrs = isFormAttrTarget(node) && canTranslateElementAttrs(node);
+      if (!allowFormAttrs && node.hasAttribute) {
+        for (let i = 0; i < ATTR_NAMES.length; i++) {
+          const attrName = ATTR_NAMES[i];
+          const origDataAttr = `data-dxl-orig-${attrName}`;
+          const lastDataAttr = `${origDataAttr}-last`;
+          if (node.hasAttribute(origDataAttr)) {
+            const origVal = node.getAttribute(origDataAttr);
+            const lastVal = node.getAttribute(lastDataAttr);
+            if (lastVal !== null && node.getAttribute(attrName) === lastVal) {
+              node.setAttribute(attrName, origVal);
+            }
+            node.removeAttribute(origDataAttr);
+            node.removeAttribute(lastDataAttr);
+            delete node[`__dxl_attr_ver_${attrName}`];
+          }
+        }
+      }
+      if (node.childNodes && node.childNodes.length) {
+        for (let i = node.childNodes.length - 1; i >= 0; i--) {
+          stack.push(node.childNodes[i]);
+        }
+      }
+    }
+  };
+
   const visitElement = (node, root) => {
-    const excluded = root ? isExcludedElement(node) :
-      immutableTextExclCache.get(node) === true || (node.matches && node.matches(TEXT_EXCLUDE_SELECTOR));
+    const excluded = root
+      ? isExcludedElement(node)
+      : Boolean((node.matches && node.matches(TEXT_EXCLUDE_SELECTOR)) || isElementEditable(node));
     if (excluded) {
-      if (node.isConnected) immutableTextExclCache.set(node, true);
+      restoreProtectedNode(node);
       if (isFormAttrTarget(node) && canTranslateElementAttrs(node) && hasAnyTranslatableAttr(node)) {
         translateElementAttrs(node);
       }
@@ -1733,6 +1856,8 @@ export function createI18nController(dict, version, restoreDomFn) {
     if (root.nodeType === 3) {
       if (root.parentElement && !isExcludedElement(root.parentElement)) {
         translateTextNode(root);
+      } else {
+        restoreProtectedNode(root);
       }
       return;
     }
@@ -1749,7 +1874,7 @@ export function createI18nController(dict, version, restoreDomFn) {
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ['title', 'aria-label', 'placeholder'],
+    attributeFilter: ['title', 'aria-label', 'placeholder', 'contenteditable'],
   };
 
   const dirtyRoots = new Set();
@@ -1761,6 +1886,7 @@ export function createI18nController(dict, version, restoreDomFn) {
   let initScanGen = 0;
   let initScanRafId = null;
   let initScanTimer = null;
+  let pendingFullRescan = false;
   const initStack = [];
 
   const clearInitCallbacks = () => {
@@ -1775,6 +1901,7 @@ export function createI18nController(dict, version, restoreDomFn) {
     ++initScanGen;
     clearInitCallbacks();
     initStack.length = 0;
+    pendingFullRescan = false;
   };
 
   const startInitialScan = (body) => {
@@ -1838,6 +1965,10 @@ export function createI18nController(dict, version, restoreDomFn) {
           initStack.push({ parent: node, index: 0, slice });
         }
       }
+      if (pendingFullRescan && gen === initScanGen && document.body === body) {
+        pendingFullRescan = false;
+        startInitialScan(body);
+      }
     };
     runSlice(firstStart);
   };
@@ -1858,7 +1989,23 @@ export function createI18nController(dict, version, restoreDomFn) {
 
     if (dirtyRoots.size > 200) {
       dirtyRoots.clear();
-      if (document.body) scanAndTranslate(document.body);
+      if (document.body) {
+        if (
+          typeof requestAnimationFrame === 'function' &&
+          typeof performance !== 'undefined' &&
+          typeof performance?.now === 'function'
+        ) {
+          // 已有分片全扫在进行时合并请求而非反复重启，避免持续更新下靠后节点饥饿
+          if (initStack.length > 0) {
+            pendingFullRescan = true;
+          } else {
+            cancelInitialScan();
+            startInitialScan(document.body);
+          }
+        } else {
+          scanAndTranslate(document.body);
+        }
+      }
       return;
     }
 
@@ -1908,35 +2055,100 @@ export function createI18nController(dict, version, restoreDomFn) {
             scheduleFlush();
             return;
           }
-          const batchSafeSet = new Set();
+          const batchExclCache = new Map();
+          const protectedRestoreCandidates = [];
+          let hasProtectionShift = false;
+          for (let i = 0; i < list.length; i++) {
+            const m = list[i];
+            if (m.type === 'childList' || (m.type === 'attributes' && m.attributeName === 'contenteditable')) {
+              hasProtectionShift = true;
+              break;
+            }
+          }
           for (let i = 0; i < list.length; i++) {
             const m = list[i];
             if (m.type === 'characterData') {
               const t = m.target;
               if (t) {
                 const rec = origTextMap.get(t);
-                if (rec && rec.lastVal === t.nodeValue && rec.ver === VERSION) {
+                const inExcluded = !t.parentElement || isExcludedElement(t.parentElement, batchExclCache);
+                const isSelfWrite = Boolean(
+                  rec &&
+                    rec.selfPending &&
+                    rec.lastVal === t.nodeValue &&
+                    rec.ver === VERSION &&
+                    (!inExcluded || (hasProtectionShift && protectedRestoreCandidates.length === 0)),
+                );
+                if (isSelfWrite) {
+                  rec.selfPending = false;
+                  if (inExcluded && t.parentElement) {
+                    // 刚由译者写入随后在同批移入保护区：保留原文记录并延后至批末还原
+                    protectedRestoreCandidates.push(t);
+                  }
                   continue;
                 }
-                if (t.parentElement && !isExcludedElement(t.parentElement, batchSafeSet)) {
+                if (inExcluded) {
+                  // 节点在保护区（含可编辑区）内发生非译者文本变更，必为宿主/用户输入，立刻放弃所有权绝不还原
+                  origTextMap.delete(t);
+                  missTextCache.delete(t);
+                } else {
+                  if (rec && rec.lastVal === t.nodeValue && rec.ver === VERSION) {
+                    continue;
+                  }
                   dirtyRoots.add(t);
                 }
               }
             } else if (m.type === 'attributes') {
               const el = m.target;
-              if (el && el.nodeType === 1 && canTranslateElementAttrs(el, batchSafeSet)) {
-                translateElementAttrs(el);
+              if (el && el.nodeType === 1) {
+                if (m.attributeName === 'contenteditable') {
+                  dirtyRoots.add(el);
+                } else if (canTranslateElementAttrs(el, batchExclCache)) {
+                  if (
+                    m.attributeName === 'title' ||
+                    m.attributeName === 'placeholder' ||
+                    m.attributeName === 'aria-label'
+                  ) {
+                    translateSingleAttr(el, m.attributeName);
+                  } else {
+                    translateElementAttrs(el);
+                  }
+                } else if (
+                  m.attributeName === 'title' ||
+                  m.attributeName === 'placeholder' ||
+                  m.attributeName === 'aria-label'
+                ) {
+                  // 保护区内属性被宿主显式改写时清除旧翻译归属标记，避免误还原宿主值
+                  const origDataAttr = `data-dxl-orig-${m.attributeName}`;
+                  el.removeAttribute(origDataAttr);
+                  el.removeAttribute(`${origDataAttr}-last`);
+                  delete el[`__dxl_attr_ver_${m.attributeName}`];
+                }
               }
             } else if (m.type === 'childList' && m.addedNodes && m.addedNodes.length > 0) {
-              if (m.target && m.target.nodeType === 1 && isExcludedElement(m.target, batchSafeSet)) {
-                continue;
-              }
+              const targetExcluded =
+                m.target && m.target.nodeType === 1 && isExcludedElement(m.target, batchExclCache);
               for (let j = 0; j < m.addedNodes.length; j++) {
                 const n = m.addedNodes[j];
-                if (n && (n.nodeType === 1 || n.nodeType === 3)) {
+                if (!n || (n.nodeType !== 1 && n.nodeType !== 3)) continue;
+                if (targetExcluded) {
+                  // 延后到整批事件处理后再还原，避免抢先覆盖同批中宿主对该节点的显式写入
+                  protectedRestoreCandidates.push(n);
+                } else {
                   dirtyRoots.add(n);
                 }
               }
+            }
+          }
+          for (let i = 0; i < protectedRestoreCandidates.length; i++) {
+            const cand = protectedRestoreCandidates[i];
+            if (!cand) continue;
+            const inProtected =
+              cand.nodeType === 3
+                ? Boolean(cand.parentElement && isExcludedElement(cand.parentElement, batchExclCache))
+                : isExcludedElement(cand, batchExclCache);
+            if (inProtected) {
+              restoreProtectedNode(cand);
             }
           }
           if (dirtyRoots.size > 0) {

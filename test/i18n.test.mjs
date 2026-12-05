@@ -1958,3 +1958,133 @@ test('Antigravity 2.38.0 专项回归：模型档位前导空格保留、季节�
   assert.equal(ctxBtn.getAttribute('aria-label'), 'Context window 42% full');
   assert.equal(muteAgentBtn.getAttribute('aria-label'), 'Mute Antigravity');
 });
+
+test('审计回归：保护区双向迁移（移出可译、移入自动还原）、contenteditable 切换与首字母分桶动态规则一致性', () => {
+  const assets = loadThemeAssets(ROOT);
+  const css = buildThemeCss({ rootDir: ROOT });
+  const { dict } = loadI18nDictionary({ rootDir: ROOT });
+  const page = createMockAntigravityPage({ light: true });
+  const { document, elements } = page;
+  const { stage } = elements;
+
+  const codeBox = document.createElement('code');
+  const movingOutSpan = document.createElement('span');
+  const txtMovingOut = document.createTextNode('Settings');
+  movingOutSpan.appendChild(txtMovingOut);
+  codeBox.appendChild(movingOutSpan);
+  stage.appendChild(codeBox);
+
+  const normalBox = document.createElement('div');
+  const movingInSpan = document.createElement('span');
+  const txtMovingIn = document.createTextNode('New Conversation');
+  movingInSpan.appendChild(txtMovingIn);
+  normalBox.appendChild(movingInSpan);
+  stage.appendChild(normalBox);
+
+  const editableHost = document.createElement('div');
+  editableHost.setAttribute('contenteditable', 'false');
+  const txtEditable = document.createTextNode('Settings');
+  editableHost.appendChild(txtEditable);
+  stage.appendChild(editableHost);
+
+  const script = buildInjectScript(css, {
+    avatarDataUri: assets.avatar.dataUri,
+    avatar: true,
+    shift: true,
+    i18n: true,
+    i18nDict: dict,
+    version: '0.1.0',
+  });
+  page.evaluate(script);
+  const i18nObs = page.observers.find((o) => o.connected && o.options?.characterData);
+  assert.ok(i18nObs, '应存在已连接的汉化 MutationObserver');
+
+  // 初始态：code 内保持原文，普通容器与非编辑容器已翻译
+  assert.equal(txtMovingOut.nodeValue, 'Settings');
+  assert.equal(txtMovingIn.nodeValue, '新建对话');
+  assert.equal(txtEditable.nodeValue, '系统设置');
+
+  // 1. 节点从 <code> 移出至普通容器：先前保护态不得被永久缓存锁死，应立刻翻译
+  normalBox.appendChild(movingOutSpan);
+  i18nObs.cb([{ type: 'childList', target: normalBox, addedNodes: [movingOutSpan] }]);
+  assert.equal(txtMovingOut.nodeValue, '系统设置', '移出保护区后的节点应能正常翻译');
+
+  // 2. 已译节点移入 <code> 保护区：应自动安全还原为原文
+  codeBox.appendChild(movingInSpan);
+  i18nObs.cb([{ type: 'childList', target: codeBox, addedNodes: [movingInSpan] }]);
+  assert.equal(txtMovingIn.nodeValue, 'New Conversation', '移入保护区的已译节点应自动还原原文');
+
+  // 3. 容器动态切换为 contenteditable="true" 时自动还原，切回 false 时恢复翻译
+  editableHost.setAttribute('contenteditable', 'true');
+  i18nObs.cb([{ type: 'attributes', target: editableHost, attributeName: 'contenteditable' }]);
+  assert.equal(txtEditable.nodeValue, 'Settings', '切入 contenteditable="true" 时应还原原文');
+
+  editableHost.setAttribute('contenteditable', 'false');
+  i18nObs.cb([{ type: 'attributes', target: editableHost, attributeName: 'contenteditable' }]);
+  assert.equal(txtEditable.nodeValue, '系统设置', '退出 contenteditable 后应重新翻译');
+
+  // 3b. contenteditable="plaintext-only" 必须受保护，且编辑区中宿主显式写入旧译文后绝不被误还原
+  const plainHost = document.createElement('div');
+  plainHost.setAttribute('contenteditable', 'plaintext-only');
+  const txtPlain = document.createTextNode('Settings');
+  plainHost.appendChild(txtPlain);
+  stage.appendChild(plainHost);
+  i18nObs.cb([{ type: 'childList', target: stage, addedNodes: [plainHost] }]);
+  assert.equal(txtPlain.nodeValue, 'Settings', 'contenteditable="plaintext-only" 内正文不得被汉化改写');
+
+  editableHost.setAttribute('contenteditable', 'plaintext-only');
+  // 模拟用户/宿主在可编辑区显式写入与旧译文同值的文本，触发 characterData 后应放弃翻译器所有权
+  txtEditable.nodeValue = '系统设置';
+  i18nObs.cb([{ type: 'characterData', target: txtEditable }]);
+  assert.equal(txtEditable.nodeValue, '系统设置', '编辑区宿主显式写入的同值中文不得被误还原为英文');
+  i18nObs.cb([{ type: 'attributes', target: editableHost, attributeName: 'contenteditable' }]);
+  assert.equal(txtEditable.nodeValue, '系统设置', '放弃所有权后即使再次同步也不得覆盖用户编辑内容');
+
+  // 3c. 同批移入保护区 + 宿主显式写入同值文本时，不得抢先还原覆盖宿主值；父容器切入编辑态后普通子元素属性应还原
+  const sameBatchSpan = document.createElement('span');
+  const txtSameBatch = document.createTextNode('New Conversation');
+  sameBatchSpan.appendChild(txtSameBatch);
+  normalBox.appendChild(sameBatchSpan);
+  i18nObs.cb([{ type: 'childList', target: normalBox, addedNodes: [sameBatchSpan] }]);
+  assert.equal(txtSameBatch.nodeValue, '新建对话');
+  codeBox.appendChild(sameBatchSpan);
+  txtSameBatch.nodeValue = '新建对话';
+  i18nObs.cb([
+    { type: 'childList', target: codeBox, addedNodes: [sameBatchSpan] },
+    { type: 'characterData', target: txtSameBatch },
+  ]);
+  assert.equal(txtSameBatch.nodeValue, '新建对话', '同批移入保护区且宿主显式写入同值时不得覆盖宿主值');
+
+  const editParent = document.createElement('div');
+  const editChild = document.createElement('span');
+  editChild.setAttribute('title', 'Settings');
+  editParent.appendChild(editChild);
+  normalBox.appendChild(editParent);
+  i18nObs.cb([{ type: 'childList', target: normalBox, addedNodes: [editParent] }]);
+  assert.equal(editChild.getAttribute('title'), '系统设置');
+  editParent.setAttribute('contenteditable', 'true');
+  editChild.isContentEditable = true;
+  i18nObs.cb([{ type: 'attributes', target: editParent, attributeName: 'contenteditable' }]);
+  assert.equal(editChild.getAttribute('title'), 'Settings', '切入编辑态后继承 isContentEditable 的普通子元素属性应还原');
+
+  // 3d. 深嵌套保护子树迭代还原不栈溢出
+  let deepRoot = document.createElement('div');
+  let cursor = deepRoot;
+  for (let d = 0; d < 2500; d++) {
+    const next = document.createElement('div');
+    cursor.appendChild(next);
+    cursor = next;
+  }
+  const deepLeaf = document.createTextNode('Settings');
+  cursor.appendChild(deepLeaf);
+  codeBox.appendChild(deepRoot);
+  assert.doesNotThrow(() => {
+    i18nObs.cb([{ type: 'childList', target: codeBox, addedNodes: [deepRoot] }]);
+  }, '2500 层深嵌套保护子树还原不应触发 RangeError 栈溢出');
+
+  // 4. 卸载后全部无损还原
+  page.evaluate(REMOVE_EXPRESSION);
+  assert.equal(txtMovingOut.nodeValue, 'Settings');
+  assert.equal(txtMovingIn.nodeValue, 'New Conversation');
+  assert.equal(txtEditable.nodeValue, '系统设置');
+});
