@@ -30,7 +30,7 @@ const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_I18N_PATH = 'assets/i18n/zh-CN.json';
 const DEFAULT_OVERRIDE_PATH = 'user/i18n.override.json';
 const ROLLBACK_FAST_EXPRESSION =
-  "(() => { const s = document.getElementById('dxl-antigravity-theme'); if (!s || s.getAttribute('data-dxl-css-sig') || s.getAttribute('data-dxl-fast') !== 'true') return false; if (typeof window === 'object' && window && window.__dxlEnterTimer) { try { clearTimeout(window.__dxlEnterTimer); } catch {} delete window.__dxlEnterTimer; } s.remove(); const h = document.documentElement; if (h) { h.removeAttribute('data-dxl-theme'); h.removeAttribute('data-dxl-shift'); h.removeAttribute('data-dxl-entering'); h.removeAttribute('data-dxl-entered'); } return true; })()";
+  "(() => { const s = document.getElementById('dxl-antigravity-theme'); if (!s || s.getAttribute('data-dxl-css-sig') || s.getAttribute('data-dxl-fast') !== 'true') return false; if (typeof window === 'object' && window && window.__dxlEnterTimer) { try { clearTimeout(window.__dxlEnterTimer); } catch {} delete window.__dxlEnterTimer; } s.remove(); const h = document.documentElement; if (h) { h.removeAttribute('data-dxl-theme'); h.removeAttribute('data-dxl-shift'); h.removeAttribute('data-dxl-snow'); h.removeAttribute('data-dxl-entering'); h.removeAttribute('data-dxl-entered'); } return true; })()";
 
 export function resolveRootPath(rootDir = DEFAULT_ROOT) {
   if (rootDir instanceof URL) {
@@ -63,6 +63,7 @@ const PAYLOAD_FINGERPRINT_FILES = Object.freeze([
   'src/cdp.js',
   'src/cdp-client.js',
   'src/i18n.js',
+  'src/snow.js',
   'src/assets.js',
   'src/runner.js',
   'assets/characters/web/avatar.webp',
@@ -79,7 +80,7 @@ function statFingerprint(filePath) {
   }
 }
 
-export function computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, i18nOverride }) {
+export function computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, snow = true, i18nOverride }) {
   const overridePath =
     typeof i18nOverride === 'string' && i18nOverride.trim()
       ? resolve(process.cwd(), i18nOverride.trim())
@@ -96,11 +97,12 @@ export function computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, i
     }
   }
   return JSON.stringify({
-    cacheFormatVersion: 3,
+    cacheFormatVersion: 4,
     resolvedRoot,
     avatar: Boolean(avatar),
     shift: Boolean(shift),
     i18n: Boolean(i18n),
+    snow: Boolean(snow),
     overridePath,
     files,
   });
@@ -154,8 +156,8 @@ function readOptionalFastScript(cacheFile, cached) {
  * @param {object} params
  * @returns {{ fingerprint: string, fastScript: string, version: string|null }}
  */
-export function readHotFastPayloadCache({ resolvedRoot, avatar, shift, i18n, i18nOverride, cacheFile }) {
-  const fingerprint = computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, i18nOverride });
+export function readHotFastPayloadCache({ resolvedRoot, avatar, shift, i18n, snow = true, i18nOverride, cacheFile }) {
+  const fingerprint = computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, snow, i18nOverride });
   if (!cacheFile || !existsSync(cacheFile)) {
     return { fingerprint, fastScript: '', version: null };
   }
@@ -176,9 +178,9 @@ export function readHotFastPayloadCache({ resolvedRoot, avatar, shift, i18n, i18
  * @param {object} params
  * @returns {{ fingerprint: string, payload: { css: string, script: string, fastScript: string, version: string, fromCache: true } | null }}
  */
-export function readHotPayloadCache({ resolvedRoot, avatar, shift, i18n, i18nOverride, cacheFile, precomputedFingerprint }) {
+export function readHotPayloadCache({ resolvedRoot, avatar, shift, i18n, snow = true, i18nOverride, cacheFile, precomputedFingerprint }) {
   const fingerprint =
-    precomputedFingerprint ?? computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, i18nOverride });
+    precomputedFingerprint ?? computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, snow, i18nOverride });
   if (!cacheFile || !existsSync(cacheFile)) {
     return { fingerprint, payload: null };
   }
@@ -499,6 +501,7 @@ export async function startWatch(options = {}) {
     avatar = true,
     shift = true,
     i18n = true,
+    snow = true,
     i18nOverride,
     watchCoreAssets = true,
     cssDebounceMs = 150,
@@ -523,6 +526,7 @@ export async function startWatch(options = {}) {
         avatar,
         shift,
         i18n,
+        snow,
         i18nOverride,
         cacheFile: payloadCacheFile,
         precomputedFingerprint,
@@ -538,6 +542,7 @@ export async function startWatch(options = {}) {
       avatar,
       shift,
       i18n,
+      snow,
       i18nOverride,
       cacheFile: payloadCacheFile,
       precomputedFingerprint,
@@ -756,6 +761,7 @@ export async function startWatch(options = {}) {
             avatar,
             shift,
             i18n,
+            snow,
             i18nOverride,
             cacheFile: payloadCacheFile,
           });
@@ -1223,6 +1229,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     avatar: true,
     shift: true,
     i18n: true,
+    snow: true,
     i18nOverride: undefined,
     daemon: false,
     ifNotRunning: false,
@@ -1270,6 +1277,10 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     }
     if (arg === '--no-i18n') {
       options.i18n = false;
+      continue;
+    }
+    if (arg === '--no-snow') {
+      options.snow = false;
       continue;
     }
     if (arg === '--i18n-override') {
@@ -1343,6 +1354,7 @@ export function formatUsage(commandName = 'inject') {
     '  --no-avatar               不注入侧边栏 24px 冬雪莲头像徽标',
     '  --no-shift                关闭对话流居中阅读偏移微调',
     '  --no-i18n                 关闭界面简体中文汉化（若已汉化则自动还原英文）',
+    '  --no-snow                 关闭窗外微雪与输入框暖纸雪脊/霜息效果',
     '  --i18n-override <路径>    指定额外的用户覆盖词典 JSON 文件',
     '  --app-asar <路径>         手动指定 Antigravity resources/app.asar 路径（用于 patch-app/unpatch-app）',
     '  --daemon                  以无交互后台日志模式运行监听（主要用于自启守护）',

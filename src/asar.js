@@ -657,6 +657,7 @@ export async function patchAppAsar(options = {}) {
   const avatar = options.avatar !== false;
   const shift = options.shift !== false;
   const i18n = options.i18n !== false;
+  const snow = options.snow !== false;
   const i18nOverride = options.i18nOverride;
 
   const { path: foundPath, candidates } = findAntigravityAsarPath(options);
@@ -692,6 +693,7 @@ export async function patchAppAsar(options = {}) {
     avatar,
     shift,
     i18n,
+    snow,
     i18nOverride,
   });
 
@@ -703,7 +705,7 @@ export async function patchAppAsar(options = {}) {
     themeVersion: payload.version,
     appVersion,
     patchedAt: new Date().toISOString(),
-    options: { avatar, shift, i18n },
+    options: { avatar, shift, i18n, snow },
   };
 
   const overrides = new Map([

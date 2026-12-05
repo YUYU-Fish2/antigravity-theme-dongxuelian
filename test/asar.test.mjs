@@ -166,6 +166,7 @@ test('patchAppAsar 与 unpatchAppAsar 完整闭环并验证钩子安全隔离外
       avatar: false,
       shift: true,
       i18n: true,
+      snow: true,
       i18nOverride: undefined,
       appAsar: asarPath,
       daemon: false,

@@ -42,6 +42,7 @@ const BUNDLED_SRC_FILES = Object.freeze([
   'launch.js',
   'net.js',
   'runner.js',
+  'snow.js',
   'theme.css',
   'watch.js',
 ]);
@@ -265,6 +266,7 @@ export function buildPluginPanelHtml() {
     <label class="row"><span>显示侧栏 24px 头像</span><input id="opt-avatar" type="checkbox" /></label>
     <label class="row"><span>宽屏（>=1100px）对话左移微调</span><input id="opt-shift" type="checkbox" /></label>
     <label class="row"><span>全界面简体中文汉化</span><input id="opt-i18n" type="checkbox" /></label>
+    <label class="row"><span>窗外初雪与输入框暖纸雪脊/霜息</span><input id="opt-snow" type="checkbox" /></label>
     <div class="actions">
       <button id="btn-reinject" type="button">立即重新注入</button>
       <button id="btn-repair" type="button" class="secondary">自检启动参数</button>
@@ -275,7 +277,7 @@ export function buildPluginPanelHtml() {
     const apiFetch = (url, init) => (window.sidecar && typeof window.sidecar.fetch === 'function') ? window.sidecar.fetch(url, init) : fetch(url, init);
     const badgeEl = document.getElementById('badge');
     const summaryEl = document.getElementById('summary');
-    const opts = ['avatar', 'shift', 'i18n'];
+    const opts = ['avatar', 'shift', 'i18n', 'snow'];
 
     function render(data) {
       const s = data.status || {};
@@ -426,6 +428,7 @@ function readSettings() {
     avatar: s.avatar !== false,
     shift: s.shift !== false,
     i18n: s.i18n !== false,
+    snow: s.snow !== false,
     i18nOverride: typeof s.i18nOverride === 'string' && s.i18nOverride.trim() ? s.i18nOverride.trim() : undefined,
     port: Number.isInteger(s.port) ? s.port : undefined,
     repoRoot: typeof s.repoRoot === 'string' ? s.repoRoot : '',
@@ -545,6 +548,7 @@ async function syncController() {
     avatar: settings.avatar,
     shift: settings.shift,
     i18n: settings.i18n,
+    snow: settings.snow,
     i18nOverride: overridePath,
     logger,
     onSync: ({ attachedCount }) => {
@@ -694,7 +698,7 @@ async function startWebUiServer() {
   const handleGetState = () => ({ status: currentState, settings: readSettings() });
   const handleUpdateSettings = async (body) => {
     const next = { ...readJson(SETTINGS_FILE, {}) };
-    for (const k of ['avatar', 'shift', 'i18n']) {
+    for (const k of ['avatar', 'shift', 'i18n', 'snow']) {
       if (typeof body?.[k] === 'boolean') next[k] = body[k];
     }
     atomicJson(SETTINGS_FILE, next);
@@ -904,6 +908,7 @@ export async function installPlugin(options = {}) {
   const avatar = options.avatar !== false;
   const shift = options.shift !== false;
   const i18n = options.i18n !== false;
+  const snow = options.snow !== false;
   const i18nOverride =
     typeof options.i18nOverride === 'string' && options.i18nOverride.trim()
       ? resolve(process.cwd(), options.i18nOverride.trim())
@@ -943,6 +948,7 @@ export async function installPlugin(options = {}) {
     avatar,
     shift,
     i18n,
+    snow,
     i18nOverride,
     cacheFile: paths.payloadCacheFile,
   });
@@ -1000,6 +1006,7 @@ export async function installPlugin(options = {}) {
     avatar,
     shift,
     i18n,
+    snow,
     ...(i18nOverride ? { i18nOverride } : {}),
     ...(options.port ? { port: options.port } : {}),
     installedAt: new Date().toISOString(),

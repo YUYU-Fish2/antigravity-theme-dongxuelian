@@ -45,6 +45,7 @@
 - **暖纸白与蓝墨色板**：以 `#F7F3EB` 纸底、`#FFFDF8` 卡片、`#EDECE9` 侧栏与 `#2C4268` / `#5C6578` 蓝墨正文为核心，配套 `#536B9E` / `#435882` 靛蓝交互高亮与 `#DDE4EF` / `#DDE8FA` 用户气泡及选中行。
 - **全页连续纸面**：使用 `paper.webp`（640px 平铺 + 35% 暖纸白柔光层）贯通侧栏、顶栏与对话画布，消除竖直纸板接缝，并柔化对话列表顶/底部渐隐条。
 - **彩铅抱书场景舞台**：将 `reading.webp` 锚定在主对话舞台（`[data-dxl-stage="conversation"]::before`）负层级，配合 `@container dxl-reading` 容器查询在宽屏（`>=1100px`）、窗口（`900–1099px`）与窄栏（`<900px`）自动退让与遮罩柔边，弹出菜单/下拉框保持实色 `#FFFDF8` 不透底。
+- **冬雪莲窗外初雪与暖纸雪脊/霜息（默认开启，仅浅色生效）**：基于纯原生 Canvas 2D 离屏水彩雪碧图在右侧窗棂区呈现三层景深微雪（左侧正文柔和退让、人物脸部轻柔避让），输入框顶缘覆以可鼠标拂雪凹陷与扬雾的物理 1D 高度场暖纸雪脊，边角点缀极雅致青莲水彩微霜息，并自动替换 Antigravity 2.38 原生冷蓝雪霜；切深色、失焦或隐藏窗口自动停帧 0% CPU 休眠，支持 `--no-snow` 与 Sidecar 面板一键开关。
 - **可选侧栏头像徽标**：浅色模式下在侧栏顶部展示 24px `avatar.webp` 徽标（可通过 `--no-avatar` 关闭）。
 
 ---
@@ -175,6 +176,7 @@ Windows 用户可直接双击对应 `.bat` 文件，各平台均支持在项目�
 | `--no-avatar` | 禁用侧栏顶部 24px 冬雪莲头像徽标 |
 | `--no-shift` | 关闭 `>=1100px` 宽屏下对话/输入列的左移微调 |
 | `--no-i18n` | 关闭界面简体中文汉化（若已汉化则自动还原原始英文） |
+| `--no-snow` | 关闭窗外初雪、输入框物理暖纸雪脊与水彩霜息（同时恢复 2.38 原生季节彩蛋） |
 | `--i18n-override <路径>` | 加载额外的用户覆盖词典 JSON 文件（合并于 `user/i18n.override.json` 之后） |
 | `--app-asar <路径>` | 手动指定 Antigravity `resources/app.asar` 文件路径（用于 `patch-app` / `unpatch-app`） |
 | `--daemon` | 后台守护模式运行 `watch`，日志输出至 `watch.log`（由 `install-theme` 自动使用） |
@@ -289,6 +291,7 @@ antigravity-theme-dongxuelian/
 │  ├─ plugin.js               # Antigravity 原生插件 Sidecar 安装、配置管理、状态面板与卸载
 │  ├─ runner.js               # injectOnce / startWatch / watchLoop / removeOnce / 日志轮转
 │  ├─ service.js              # 一次安装永久生效、开机自启（Win/macOS/Linux）、状态与卸载服务
+│  ├─ snow.js                 # 冬雪莲窗外三层初雪、物理暖纸雪脊与水彩微霜息运行时引擎
 │  └─ theme.css               # Antigravity 浅色令牌、连续纸面与响应式抱书舞台样式
 ├─ scripts/check.mjs          # JS 语法、WebP 资产预算、汉化词典与 CSS 完整性静态校验
 ├─ test/                      # 资产、ASAR 打包、Sidecar 插件与快捷方式、汉化、CSS、守护进程与 Mock CDP 测试

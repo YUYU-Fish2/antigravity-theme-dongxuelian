@@ -198,6 +198,7 @@ test('parseCliArgs 与 formatUsage 正确解析 --no-i18n 与 --i18n-override �
     port: undefined,
     avatar: true,
     shift: true,
+    snow: true,
     i18n: false,
     i18nOverride: 'custom.json',
     daemon: false,
@@ -208,6 +209,7 @@ test('parseCliArgs 与 formatUsage 正确解析 --no-i18n 与 --i18n-override �
     port: undefined,
     avatar: true,
     shift: true,
+    snow: true,
     i18n: true,
     i18nOverride: './user/my.json',
     daemon: false,
@@ -1748,4 +1750,211 @@ test('Antigravity 2.37.0 专项回归：Plan 步骤进度、自定义项 Token �
   assert.equal(planBtn.getAttribute('title'), 'Review header');
   assert.equal(convRow.getAttribute('aria-label'), 'Conversation: Local ChatGPT Integration Control');
   assert.equal(nameInput.getAttribute('placeholder'), 'Enter Workspace name...');
+});
+
+test('Antigravity 2.38.0 专项回归：模型档位前导空格保留、季节彩蛋与 2.38 新增词条/动态规则/防误译保护及 100% 还原', () => {
+  const page = createMockAntigravityPage({ light: true });
+  const { document, elements } = page;
+  const { baseCount, dict } = loadI18nDictionary({ rootDir: ROOT });
+  assert.ok(baseCount >= 4300, `基础词典应至少包含 4300 词条（实际 ${baseCount}）`);
+
+  const box = document.createElement('div');
+  elements.sidebar.appendChild(box);
+
+  // 1. 真实 2.38.0 模型选择器按钮结构：Gemini 4 Neon + <span class="opacity-70"> High</span>
+  const effortCases = [
+    [' High', 'Gemini 4 Neon 高', ' 高'],
+    [' Medium', 'Gemini 4 Neon 中', ' 中'],
+    [' Low', 'Gemini 4 Neon 低', ' 低'],
+    [' Extra', 'Gemini 4 Neon 超高', ' 超高'],
+    [' Extra High', 'Gemini 4 Neon 超高', ' 超高'],
+    [' Max', 'Gemini 4 Neon 最高', ' 最高'],
+    [' High · 1M', 'Gemini 4 Neon 高 · 1M', ' 高 · 1M'],
+  ];
+  const modelButtons = effortCases.map(([rawEffort]) => {
+    const btn = document.createElement('button');
+    btn.setAttribute('data-testid', 'model-selector-trigger');
+    btn.setAttribute('aria-label', `Select model, current: Gemini 4 Neon${rawEffort}`);
+    const labelSpan = document.createElement('span');
+    appendText(document, labelSpan, 'Gemini 4 Neon');
+    const effortSpan = document.createElement('span');
+    effortSpan.setAttribute('class', 'opacity-70');
+    const effortNode = appendText(document, effortSpan, rawEffort);
+    labelSpan.appendChild(effortSpan);
+    btn.appendChild(labelSpan);
+    box.appendChild(btn);
+    return { btn, labelSpan, effortNode, rawEffort };
+  });
+
+  // 2. 兼容普通无空白纯字母与带两侧空白词条
+  const plainHigh = appendText(document, box, 'High');
+  const paddedSettings = appendText(document, box, '  Settings  ');
+
+  // 3. 2.38.0 新增静态词条（季节彩蛋、实时浏览器、预存重置、API 密钥、受限模式、操控电脑权限、上下文窗口、语音反馈）
+  const staticCases = [
+    ['Hide snow', '隐藏雪效'],
+    ['Hide Seasonal Touches', '隐藏季节彩蛋'],
+    ['Seasonal touches', '季节彩蛋'],
+    ['Small holiday details through Jan 1', '持续至 1 月 1 日的节日小细节'],
+    ['Live browser', '实时浏览器'],
+    ['Take control', '接管控制'],
+    ['The browser was restarted. Pages that were open, text typed into them and sign-ins from before are gone.', '浏览器已重启。此前打开的页面、输入的文本及登录状态已清除。'],
+    ['Approved Sites', '已批准的网站'],
+    ['Browser File Downloads', '浏览器文件下载'],
+    ['Select Chrome profile', '选择 Chrome 配置文件'],
+    ['Agent sound playback blocked.', 'Agent 提示音播放已被阻止。'],
+    ['Banked Resets', '预存重置次数'],
+    ['Covered by Banked Resets', '支持预存重置'],
+    ['Use 1 banked reset?', '是否使用 1 次预存重置？'],
+    ['Gemini API Key', 'Gemini API 密钥'],
+    ['Using your Gemini API key', '当前正在使用您的 Gemini API 密钥'],
+    ['This project is in Restricted Mode', '此项目处于受限模式'],
+    ['Stay restricted', '保持受限'],
+    ['Computer use: app permissions', '操控电脑：应用权限'],
+    ['Sensitive action confirmation', '敏感操作确认'],
+    ['Context Window', '上下文窗口'],
+    ['Instructions and tools', '指令与工具'],
+    ['Free', '剩余空间'],
+    ['Rate call', '评价本次通话'],
+    ['Plugin panel is stopped.', '插件面板已停止。'],
+    ['Hide name and email', '隐藏姓名和邮箱'],
+    ['Same conversation each run', '每次运行复用同一对话'],
+    ['Queued for delivery to the agent', '已排队，等待发送给 Agent'],
+  ];
+  const staticNodes = staticCases.map(([raw]) => {
+    const sp = document.createElement('span');
+    const tn = appendText(document, sp, raw);
+    box.appendChild(sp);
+    return tn;
+  });
+
+  // 4. 2.38.0 新增动态规则（文本 + 属性）
+  const dynCases = [
+    ['2 banked resets available', '2 次预存重置可用'],
+    ['3 banked resets', '3 次预存重置'],
+    ['Use banked reset (2 left)', '使用预存重置（剩余 2 次）'],
+    ['Changes take effect after restarting Antigravity.', '重启 Antigravity 后更改生效。'],
+    ['Saved Gemini API key ending in ab12', '已保存尾号为 ab12 的 Gemini API 密钥'],
+    ['Trust folders in demo-repo?', '是否信任 demo-repo 中的文件夹？'],
+    ['Live browser view unavailable: disconnected', '实时浏览器视图不可用：disconnected'],
+    ['Redeemed Weekly Reset! Gemini limits are back to 100%.', '已兑换 Weekly Reset！Gemini limits 已恢复至 100%。'],
+  ];
+  const dynNodes = dynCases.map(([raw]) => {
+    const sp = document.createElement('span');
+    const tn = appendText(document, sp, raw);
+    box.appendChild(sp);
+    return tn;
+  });
+
+  const holidayDismissBtn = document.createElement('button');
+  holidayDismissBtn.setAttribute('aria-label', 'Hide Seasonal Touches');
+  box.appendChild(holidayDismissBtn);
+
+  const ctxBtn = document.createElement('button');
+  ctxBtn.setAttribute('aria-label', 'Context window 42% full');
+  box.appendChild(ctxBtn);
+
+  const ctxCompactBtn = document.createElement('button');
+  ctxCompactBtn.setAttribute('aria-label', 'Context window about 68% full, compacted since the last response');
+  box.appendChild(ctxCompactBtn);
+
+  const ctxBar = document.createElement('div');
+  ctxBar.setAttribute('aria-label', '42% of the context window used');
+  box.appendChild(ctxBar);
+
+  const liveCanvas = document.createElement('canvas');
+  liveCanvas.setAttribute('aria-label', 'Live tab of Research Agent');
+  box.appendChild(liveCanvas);
+
+  const appPermSelect = document.createElement('button');
+  appPermSelect.setAttribute('aria-label', 'Permission for Finder');
+  box.appendChild(appPermSelect);
+
+  const muteAgentBtn = document.createElement('button');
+  muteAgentBtn.setAttribute('aria-label', 'Mute Antigravity');
+  box.appendChild(muteAgentBtn);
+
+  const unmuteAgentBtn = document.createElement('button');
+  unmuteAgentBtn.setAttribute('aria-label', 'Unmute Antigravity');
+  box.appendChild(unmuteAgentBtn);
+
+  // 5. 2.38.0 新增高风险内容容器保护（不可被翻译）
+  const folderItem = document.createElement('li');
+  folderItem.setAttribute('data-testid', 'workspace-trust-folder');
+  const folderText = appendText(document, folderItem, 'Settings');
+  box.appendChild(folderItem);
+
+  const liveAddr = document.createElement('div');
+  liveAddr.setAttribute('data-testid', 'live-browser-tab-address');
+  const liveAddrText = appendText(document, liveAddr, 'Open');
+  box.appendChild(liveAddr);
+
+  const liveTab = document.createElement('button');
+  liveTab.setAttribute('data-testid', 'live-browser-tab');
+  const liveTabName = document.createElement('span');
+  liveTabName.setAttribute('class', 'truncate font-medium');
+  const liveTabText = appendText(document, liveTabName, 'Settings');
+  liveTab.appendChild(liveTabName);
+  box.appendChild(liveTab);
+
+  const autoCmd = document.createElement('code');
+  autoCmd.setAttribute('data-testid', 'automation-command-text');
+  const autoCmdText = appendText(document, autoCmd, 'Open');
+  box.appendChild(autoCmd);
+
+  const css = buildThemeCss({ rootDir: ROOT });
+  const script = buildInjectScript(css, {
+    avatar: false,
+    shift: true,
+    i18n: true,
+    i18nDict: dict,
+    version: '2.38.0-test',
+  });
+  page.evaluate(script);
+
+  // 校验模型档位前导空格不粘连
+  effortCases.forEach(([, expectedFull, expectedEffort], idx) => {
+    const item = modelButtons[idx];
+    assert.equal(item.effortNode.nodeValue, expectedEffort);
+    assert.equal(item.labelSpan.textContent, expectedFull);
+  });
+  assert.equal(plainHigh.nodeValue, '高');
+  assert.equal(paddedSettings.nodeValue, '  系统设置  ');
+
+  // 校验 2.38.0 静态词条与动态规则
+  staticCases.forEach(([, expected], idx) => {
+    assert.equal(staticNodes[idx].nodeValue, expected);
+  });
+  dynCases.forEach(([, expected], idx) => {
+    assert.equal(dynNodes[idx].nodeValue, expected);
+  });
+  assert.equal(holidayDismissBtn.getAttribute('aria-label'), '隐藏季节彩蛋');
+  assert.equal(ctxBtn.getAttribute('aria-label'), '上下文窗口已占用 42%');
+  assert.equal(ctxCompactBtn.getAttribute('aria-label'), '上下文窗口约占用 68%（自上次回复后已压缩）');
+  assert.equal(ctxBar.getAttribute('aria-label'), '上下文窗口已使用 42%');
+  assert.equal(liveCanvas.getAttribute('aria-label'), 'Research Agent 的实时标签页');
+  assert.equal(appPermSelect.getAttribute('aria-label'), 'Finder 的权限');
+  assert.equal(muteAgentBtn.getAttribute('aria-label'), '静音 Antigravity');
+  assert.equal(unmuteAgentBtn.getAttribute('aria-label'), '取消静音 Antigravity');
+
+  // 校验高风险容器保持原文
+  assert.equal(folderText.nodeValue, 'Settings');
+  assert.equal(liveAddrText.nodeValue, 'Open');
+  assert.equal(liveTabText.nodeValue, 'Settings');
+  assert.equal(autoCmdText.nodeValue, 'Open');
+
+  // 校验卸载后 100% 完整还原（包含前导空格）
+  page.evaluate(REMOVE_EXPRESSION);
+  effortCases.forEach(([rawEffort], idx) => {
+    const item = modelButtons[idx];
+    assert.equal(item.effortNode.nodeValue, rawEffort);
+    assert.equal(item.labelSpan.textContent, `Gemini 4 Neon${rawEffort}`);
+  });
+  assert.equal(plainHigh.nodeValue, 'High');
+  assert.equal(paddedSettings.nodeValue, '  Settings  ');
+  assert.equal(staticNodes[0].nodeValue, 'Hide snow');
+  assert.equal(dynNodes[0].nodeValue, '2 banked resets available');
+  assert.equal(holidayDismissBtn.getAttribute('aria-label'), 'Hide Seasonal Touches');
+  assert.equal(ctxBtn.getAttribute('aria-label'), 'Context window 42% full');
+  assert.equal(muteAgentBtn.getAttribute('aria-label'), 'Mute Antigravity');
 });

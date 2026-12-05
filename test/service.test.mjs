@@ -478,6 +478,7 @@ test('rotateLogIfNeeded 正确轮转超限日志，--if-not-running 不重复启
       avatar: true,
       shift: true,
       i18n: true,
+      snow: true,
       i18nOverride: undefined,
       daemon: true,
       ifNotRunning: true,

@@ -1,4 +1,5 @@
 import { createI18nController, restoreI18nDom } from './i18n.js';
+import { createSnowController } from './snow.js';
 import { isAntigravityAppUrl } from './cdp-client.js';
 
 export {
@@ -162,6 +163,7 @@ function cleanupDxlDom(styleId, restoreDomFn) {
   if (html) {
     html.removeAttribute('data-dxl-theme');
     html.removeAttribute('data-dxl-shift');
+    html.removeAttribute('data-dxl-snow');
     html.removeAttribute('data-dxl-entering');
     html.removeAttribute('data-dxl-entered');
     html.removeAttribute('data-dxl-art-ready');
@@ -175,6 +177,9 @@ function cleanupDxlDom(styleId, restoreDomFn) {
   }
   for (const el of document.querySelectorAll('[data-dxl-avatar]')) {
     el.remove();
+  }
+  for (const el of document.querySelectorAll('canvas[data-dxl-snow]')) {
+    if (el !== document.documentElement) el.remove();
   }
   if (document.body && typeof restoreDomFn === 'function') {
     restoreDomFn(document.body);
@@ -196,12 +201,13 @@ function cleanupDxlDom(styleId, restoreDomFn) {
  */
 export function buildInjectScript(
   css,
-  { avatarDataUri = '', avatar = true, shift = true, i18n = true, i18nDict = null, version = '0.1.0' } = {},
+  { avatarDataUri = '', avatar = true, shift = true, i18n = true, i18nDict = null, snow = true, version = '0.1.0' } = {},
 ) {
   if (typeof css !== 'string' || !css.trim()) {
     throw new Error('CSS 内容不能为空');
   }
   const enableI18n = Boolean(i18n);
+  const enableSnow = Boolean(snow);
   const config = {
     styleId: 'dxl-antigravity-theme',
     cssText: compactInjectCss(css),
@@ -209,13 +215,15 @@ export function buildInjectScript(
     enableAvatar: Boolean(avatar && avatarDataUri),
     enableShift: Boolean(shift),
     enableI18n,
+    enableSnow,
     i18nDict: enableI18n && i18nDict && typeof i18nDict === 'object' ? i18nDict : {},
     version: String(version || '0.1.0'),
   };
 
   const prefix = INJECT_PREFIX;
-  const suffix = enableI18n ? INJECT_SUFFIX_WITH_I18N : INJECT_SUFFIX_NO_I18N;
-  return `${prefix}\nconst CFG = ${JSON.stringify(config)};\n${suffix}`;
+  const i18nHeader = enableI18n ? INJECT_I18N_DECL : 'const createI18nController = null;';
+  const snowHeader = enableSnow ? INJECT_SNOW_DECL : 'const createSnowController = null;';
+  return `${prefix}\nconst CFG = ${JSON.stringify(config)};\n${i18nHeader}\n${snowHeader}\n${INJECT_SUFFIX_BODY}`;
 }
 
 const INJECT_PREFIX = compactInjectJs(`(() => {
@@ -246,7 +254,7 @@ const INJECT_PREFIX = compactInjectJs(`(() => {
  * @param {string} [options.version]
  * @returns {string}
  */
-export function buildFastPaintScript(fastCss, { shift = true, version = '0.1.0' } = {}) {
+export function buildFastPaintScript(fastCss, { shift = true, snow = true, version = '0.1.0' } = {}) {
   if (typeof fastCss !== 'string' || !fastCss.trim()) {
     return '';
   }
@@ -254,6 +262,7 @@ export function buildFastPaintScript(fastCss, { shift = true, version = '0.1.0' 
     styleId: 'dxl-antigravity-theme',
     cssText: compactInjectCss(fastCss),
     enableShift: Boolean(shift),
+    enableSnow: Boolean(snow),
     version: String(version || '0.1.0'),
   };
   return `${INJECT_PREFIX}\nconst FCFG = ${JSON.stringify(config)};\n${FAST_PAINT_SUFFIX}`;
@@ -270,6 +279,11 @@ const FAST_PAINT_SUFFIX = compactInjectJs(`const existing = document.getElementB
       html.removeAttribute('data-dxl-shift');
     } else {
       html.setAttribute('data-dxl-shift', 'off');
+    }
+    if (FCFG.enableSnow) {
+      html.removeAttribute('data-dxl-snow');
+    } else {
+      html.setAttribute('data-dxl-snow', 'off');
     }
     const reduced =
       typeof window === 'object' &&
@@ -324,6 +338,7 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
   let observedTarget = null;
   let rootObserver = null;
   let i18nCtrl = CFG.enableI18n ? createI18nController(CFG.i18nDict, CFG.version, restoreI18nDom) : null;
+  let snowCtrl = CFG.enableSnow && typeof createSnowController === 'function' ? createSnowController() : null;
   let restoredI18nBody = null;
   CFG.i18nDict = null;
   const cssSig = CFG.version + ':' + CFG.cssText.length;
@@ -512,6 +527,11 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
       html.removeAttribute('data-dxl-shift');
     } else {
       html.setAttribute('data-dxl-shift', 'off');
+    }
+    if (CFG.enableSnow) {
+      html.removeAttribute('data-dxl-snow');
+    } else {
+      html.setAttribute('data-dxl-snow', 'off');
     }
   };
 
@@ -747,6 +767,16 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
     }
   };
 
+  const syncSnow = () => {
+    if (snowCtrl) {
+      snowCtrl.sync({ stageEl: cachedStage });
+    } else {
+      for (const el of document.querySelectorAll('canvas[data-dxl-snow]')) {
+        if (el !== document.documentElement) el.remove();
+      }
+    }
+  };
+
   const syncI18n = () => {
     if (i18nCtrl) {
       i18nCtrl.ensureStarted();
@@ -765,6 +795,7 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
       syncHtmlAttributes();
       ensureReadingArtReveal();
       syncConversationMarkers();
+      syncSnow();
       syncSidebarAvatar();
       syncI18n();
     } finally {
@@ -794,12 +825,19 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
       isLightTheme() &&
       cachedStage &&
       cachedStage.isConnected &&
-      (!CFG.enableAvatar || (cachedAvatar && cachedAvatar.isConnected));
+      (!CFG.enableAvatar || (cachedAvatar && cachedAvatar.isConnected)) &&
+      (!snowCtrl || snowCtrl.isHealthy());
     for (let i = 0; i < mutations.length; i++) {
       const m = mutations[i];
       if (!m) continue;
       if (m.type === 'attributes') {
-        if (m.target === document.body) return true;
+        if (
+          m.target === document.body ||
+          m.attributeName === 'data-browser-hole' ||
+          m.attributeName === 'contenteditable'
+        ) {
+          return true;
+        }
         continue;
       }
       if (m.type === 'childList') {
@@ -856,7 +894,7 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['class'],
+        attributeFilter: ['class', 'data-browser-hole', 'contenteditable'],
       });
       observedTarget = target;
     }
@@ -908,6 +946,10 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
       document.removeEventListener('DOMContentLoaded', onDomReady);
       domListenerAttached = false;
     }
+    if (snowCtrl) {
+      snowCtrl.destroy();
+      snowCtrl = null;
+    }
     if (i18nCtrl) {
       i18nCtrl.stop({ restore: false });
       i18nCtrl = null;
@@ -945,16 +987,17 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
     lightMode: isLightTheme(),
     hasStage: Boolean(document.querySelector('[data-dxl-stage="conversation"]')),
     hasAvatar: Boolean(document.querySelector('[data-dxl-avatar="true"]')),
+    hasSnow: Boolean(CFG.enableSnow && document.querySelector('canvas[data-dxl-snow="stage"]')),
     hasI18n: CFG.enableI18n,
     conflicts,
   };
 })();`);
 
-const INJECT_SUFFIX_WITH_I18N = `${compactInjectJs(`const createI18nController = ${compactInjectJs(createI18nController.toString())};`)}\n${INJECT_SUFFIX_BODY}`;
-const INJECT_SUFFIX_NO_I18N = `const createI18nController = null;\n${INJECT_SUFFIX_BODY}`;
+const INJECT_I18N_DECL = compactInjectJs(`const createI18nController = ${compactInjectJs(createI18nController.toString())};`);
+const INJECT_SNOW_DECL = compactInjectJs(`const createSnowController = ${compactInjectJs(createSnowController.toString())};`);
 
 /**
- * 卸载脚本表达式：清理样式节点、观察器、舞台属性、侧边栏头像与界面汉化痕迹。
+ * 卸载脚本表达式：清理样式节点、观察器、舞台属性、侧边栏头像、微雪霜晶与界面汉化痕迹。
  */
 export const REMOVE_EXPRESSION = compactInjectJs(`(() => {
   const cleanupDxlDom = ${compactInjectJs(cleanupDxlDom.toString())};
@@ -963,6 +1006,7 @@ export const REMOVE_EXPRESSION = compactInjectJs(`(() => {
   const removedStage = document.querySelectorAll('[data-dxl-stage]').length;
   const removedTrack = document.querySelectorAll('[data-dxl-reading-track]').length;
   const removedAvatar = document.querySelectorAll('[data-dxl-avatar]').length;
+  const removedSnow = document.querySelectorAll('canvas[data-dxl-snow]').length;
   const removedI18nAttrs = document.querySelectorAll(
     '[data-dxl-orig-title], [data-dxl-orig-placeholder], [data-dxl-orig-aria-label]',
   ).length;
@@ -982,6 +1026,7 @@ export const REMOVE_EXPRESSION = compactInjectJs(`(() => {
     removedStage,
     removedTrack,
     removedAvatar,
+    removedSnow,
     removedI18nAttrs,
   };
 })();`);

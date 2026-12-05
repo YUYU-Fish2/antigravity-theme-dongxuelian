@@ -76,6 +76,7 @@ export function prepareRuntimePayload({
   avatar = true,
   shift = true,
   i18n = true,
+  snow = true,
   i18nOverride,
   cacheFile,
   precomputedFingerprint,
@@ -83,7 +84,7 @@ export function prepareRuntimePayload({
   const resolvedRoot = resolveRootPath(rootDir);
   let fingerprint = precomputedFingerprint;
   if (cacheFile && fingerprint === undefined) {
-    const cached = readHotPayloadCache({ resolvedRoot, avatar, shift, i18n, i18nOverride, cacheFile });
+    const cached = readHotPayloadCache({ resolvedRoot, avatar, shift, i18n, snow, i18nOverride, cacheFile });
     fingerprint = cached.fingerprint;
     if (cached.payload) {
       return cached.payload;
@@ -101,9 +102,10 @@ export function prepareRuntimePayload({
     shift,
     i18n,
     i18nDict,
+    snow,
     version,
   });
-  const fastScript = fastCss ? buildFastPaintScript(fastCss, { shift, version }) : '';
+  const fastScript = fastCss ? buildFastPaintScript(fastCss, { shift, snow, version }) : '';
 
   if (cacheFile) {
     try {
@@ -160,6 +162,7 @@ export async function injectOnce(options = {}) {
     avatar = true,
     shift = true,
     i18n = true,
+    snow = true,
     i18nOverride,
     fetchImpl,
     WebSocketImpl,
@@ -174,7 +177,7 @@ export async function injectOnce(options = {}) {
     return { port: targetPort, injectedCount: 0, results: [], failures: [] };
   }
 
-  const { script, version } = prepareRuntimePayload({ rootDir, avatar, shift, i18n, i18nOverride });
+  const { script, version } = prepareRuntimePayload({ rootDir, avatar, shift, i18n, snow, i18nOverride });
   const escapedScript = JSON.stringify(script);
   const orderedResults = [];
   const orderedFailures = [];

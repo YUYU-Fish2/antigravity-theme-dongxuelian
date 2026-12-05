@@ -89,6 +89,7 @@ export function normalizeInstallOptions(options = {}, cwd = process.cwd()) {
     avatar: options.avatar !== false,
     shift: options.shift !== false,
     i18n: options.i18n !== false,
+    snow: options.snow !== false,
     i18nOverride: overrideRaw ? resolve(cwd, overrideRaw) : undefined,
   };
 }
@@ -115,6 +116,9 @@ export function buildWatchDaemonArgs(options = {}, { includeIfNotRunning = true 
   }
   if (options.i18n === false) {
     args.push('--no-i18n');
+  }
+  if (options.snow === false) {
+    args.push('--no-snow');
   }
   if (options.i18nOverride) {
     args.push('--i18n-override', String(options.i18nOverride));
@@ -742,6 +746,7 @@ export async function installTheme(options = {}) {
     avatar: normalizedOptions.avatar,
     shift: normalizedOptions.shift,
     i18n: normalizedOptions.i18n,
+    snow: normalizedOptions.snow,
     i18nOverride: normalizedOptions.i18nOverride,
     cacheFile: join(paths.runtimeDir, 'payload-cache.json'),
   });
