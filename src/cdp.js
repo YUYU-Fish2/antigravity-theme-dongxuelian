@@ -351,7 +351,6 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
   let readingUri = readingUriMatch ? readingUriMatch[2] : '';
   let cachedStage = null;
   let cachedAvatar = null;
-  let cachedAvatarInPrimary = false;
   let rafId = 0;
   let rafPending = false;
   let mutating = false;
@@ -676,27 +675,19 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
     }
   };
 
+  const AVATAR_HOST_SELS = '[data-testid="app-logo-menu-trigger"],[data-testid="app-icon-new-conversation-button"]';
   const syncSidebarAvatar = () => {
-    if (!CFG.enableAvatar || !isLightTheme()) {
-      cachedAvatar = null;
-      cachedAvatarInPrimary = false;
-      for (const node of document.querySelectorAll('[data-dxl-avatar="true"]')) {
-        node.remove();
+    const showAvatar = CFG.enableAvatar && isLightTheme();
+    let headerHost = null;
+    if (showAvatar) {
+      for (const selector of AVATAR_HOST_SELS.split(',')) {
+        headerHost = Array.from(document.querySelectorAll(selector)).find(
+          node => !node.closest('[role="dialog"], [aria-modal="true"]'),
+        );
+        if (headerHost) break;
       }
-      return;
     }
-
-    if (cachedAvatar && cachedAvatar.isConnected && cachedAvatarInPrimary && cachedAvatar.parentElement) {
-      return;
-    }
-
-    const existingList = Array.from(document.querySelectorAll('[data-dxl-avatar="true"]'));
-    const appIconBtn = document.querySelector('[data-testid="app-icon-new-conversation-button"]');
-    const isPrimaryHost = Boolean(
-      appIconBtn && !appIconBtn.closest('[role="dialog"]') && !appIconBtn.closest('[aria-modal="true"]'),
-    );
-    let headerHost = isPrimaryHost ? appIconBtn : null;
-    if (!headerHost) {
+    if (showAvatar && !headerHost) {
       const sidebar =
         document.querySelector('[data-testid="sidebar-split"] .bg-sidebar.flex-col') ||
         document.querySelector('.bg-sidebar.flex-col') ||
@@ -704,26 +695,26 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
       if (sidebar) {
         headerHost =
           sidebar.querySelector('[data-testid="sidebar-header"]') ||
-          sidebar.firstElementChild ||
+          Array.from(sidebar.children).find(node => !node.hasAttribute('data-dxl-avatar')) ||
           sidebar;
       }
     }
+    for (const node of document.querySelectorAll('[data-dxl-avatar]')) {
+      if (node !== cachedAvatar) node.remove();
+    }
     if (!headerHost) {
+      if (cachedAvatar) cachedAvatar.remove();
       cachedAvatar = null;
-      cachedAvatarInPrimary = false;
-      for (const node of existingList) {
-        node.remove();
+      avatarRevealGen += 1;
+      clearAvatarTimers();
+      return;
+    }
+    if (cachedAvatar) {
+      if (headerHost.firstElementChild !== cachedAvatar) headerHost.prepend(cachedAvatar);
+      if (!avatarFallbackTimer && cachedAvatar.getAttribute('data-dxl-avatar-ready') === 'false') {
+        cachedAvatar.setAttribute('data-dxl-avatar-ready', 'true');
       }
       return;
-    }
-
-    if (existingList.length === 1 && existingList[0].parentElement === headerHost) {
-      cachedAvatar = existingList[0];
-      cachedAvatarInPrimary = isPrimaryHost;
-      return;
-    }
-    for (const node of existingList) {
-      node.remove();
     }
 
     const badge = document.createElement('span');
@@ -740,7 +731,6 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
     badge.appendChild(img);
     headerHost.prepend(badge);
     cachedAvatar = badge;
-    cachedAvatarInPrimary = isPrimaryHost;
     if (typeof img.decode === 'function' && !prefersReducedMotion()) {
       clearAvatarTimers();
       const gen = ++avatarRevealGen;
@@ -750,7 +740,10 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
         if (avatarSettled || gen !== avatarRevealGen) return;
         avatarSettled = true;
         clearAvatarTimers();
-        if (!badge.isConnected) return;
+        if (!badge.isConnected) {
+          badge.setAttribute('data-dxl-avatar-ready', 'true');
+          return;
+        }
         badge.setAttribute('data-dxl-avatar-fade', 'true');
         badge.setAttribute('data-dxl-avatar-ready', 'true');
         if (typeof setTimeout === 'function') {
@@ -844,12 +837,17 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
       const m = mutations[i];
       if (!m) continue;
       if (m.type === 'attributes') {
+        const t = m.target, a = m.attributeName;
         if (
-          m.target === document.body ||
-          m.attributeName === 'data-browser-hole' ||
-          m.attributeName === 'data-has-browser-hole' ||
-          m.attributeName === 'data-has-drawer-browser-hole' ||
-          m.attributeName === 'contenteditable'
+          t === document.body ||
+          a === 'data-browser-hole' ||
+          a === 'data-has-browser-hole' ||
+          a === 'data-has-drawer-browser-hole' ||
+          a === 'contenteditable' ||
+          (CFG.enableAvatar &&
+            t?.nodeType === 1 &&
+            ((a === 'data-testid' && (cachedAvatar?.parentElement === t || t.matches?.(AVATAR_HOST_SELS))) ||
+              ((a === 'role' || a === 'aria-modal') && (t.contains?.(cachedAvatar) || t.querySelector?.(AVATAR_HOST_SELS)))))
         ) {
           return true;
         }
@@ -909,7 +907,7 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['class', 'data-browser-hole', 'data-has-browser-hole', 'data-has-drawer-browser-hole', 'contenteditable'],
+        attributeFilter: ['class', 'data-testid', 'role', 'aria-modal', 'data-browser-hole', 'data-has-browser-hole', 'data-has-drawer-browser-hole', 'contenteditable'],
       });
       observedTarget = target;
     }
@@ -945,8 +943,8 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
     clearArtTimers();
     clearAvatarTimers();
     cachedStage = null;
+    if (cachedAvatar) cachedAvatar.remove();
     cachedAvatar = null;
-    cachedAvatarInPrimary = false;
     restoredI18nBody = null;
     if (observer) {
       observer.disconnect();

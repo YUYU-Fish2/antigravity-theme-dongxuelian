@@ -785,6 +785,23 @@ body.theme-light [data-testid="app-icon-new-conversation-button"] > [data-dxl-av
   box-shadow: 0 1px 3px rgba(44, 66, 104, 0.14);
 }
 
+body.theme-light [data-testid="app-logo-menu-trigger"]:has(> [data-dxl-avatar="true"]) > svg:first-of-type {
+  display: none !important;
+}
+
+body.theme-light [data-testid="app-logo-menu-trigger"] > [data-dxl-avatar] {
+  width: 22px;
+  height: 22px;
+  margin: 0 !important;
+}
+
+body.theme-light [data-testid="app-logo-menu-trigger"] > [data-dxl-avatar] > img {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  box-shadow: 0 1px 3px rgba(44, 66, 104, 0.14);
+}
+
 /* ==========================================================================
    5. 分屏 Chrome 与内置浏览器工具栏细节（顶栏、标签栏、分割线、地址栏）
    ========================================================================== */

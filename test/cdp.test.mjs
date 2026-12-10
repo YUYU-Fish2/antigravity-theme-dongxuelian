@@ -369,6 +369,61 @@ test('新版 Antigravity 布局优先将 [data-main-content-body] > .flex-1.min-
   assert.equal(document.querySelectorAll('[data-dxl-avatar="true"]').length, 1);
 });
 
+test('新版应用菜单跳过弹窗，接管回退或旧版头像并可完整还原', () => {
+  const script = buildInjectScript('body {}', { avatarDataUri: 'data:image/png;base64,AA==', i18n: false, snow: false });
+  for (const withLegacy of [false, true]) {
+    const page = createMockAntigravityPage();
+    const { document, elements: { body, sidebarHeader } } = page;
+    const sync = () => page.observers.forEach(observer => observer.trigger());
+    const button = () => {
+      const host = document.createElement('button');
+      host.setAttribute('data-testid', 'app-logo-menu-trigger');
+      return host;
+    };
+    for (const [name, value] of [['role', 'dialog'], ['aria-modal', 'true']]) {
+      const modal = body.appendChild(document.createElement('div'));
+      modal.setAttribute(name, value);
+      modal.appendChild(button());
+    }
+    page.evaluate(script);
+    const badge = sidebarHeader.firstElementChild;
+    assert.equal(badge?.getAttribute('data-dxl-avatar'), 'true');
+    if (withLegacy) {
+      const legacy = body.appendChild(button());
+      legacy.setAttribute('data-testid', 'app-icon-new-conversation-button');
+      sync();
+      assert.equal(legacy.firstElementChild, badge);
+    }
+    const menu = body.appendChild(button());
+    const logo = menu.appendChild(document.createElement('svg'));
+    const arrow = menu.appendChild(document.createElement('svg'));
+    logo.setAttribute('width', '22');
+    arrow.setAttribute('width', '14');
+    const duplicate = body.appendChild(document.createElement('span'));
+    duplicate.setAttribute('data-dxl-avatar', 'true');
+    sync();
+    assert.equal(menu.firstElementChild === badge, true, '新版主按钮应复用原头像并放在首位');
+    assert.deepEqual(menu.children, [badge, logo, arrow]);
+    assert.deepEqual(document.querySelectorAll('[data-dxl-avatar]'), [badge]);
+
+    const assertRestored = () => {
+      assert.deepEqual(menu.children, [logo, arrow]);
+      assert.equal(document.querySelectorAll('[data-dxl-avatar]').length, 0);
+      assert.deepEqual([...menu.attributes], [['data-testid', 'app-logo-menu-trigger']]);
+      assert.deepEqual([...logo.attributes], [['width', '22']]);
+      assert.deepEqual([...arrow.attributes], [['width', '14']]);
+    };
+    body.className = 'theme-dark';
+    sync();
+    assertRestored();
+    body.className = 'theme-light';
+    sync();
+    assert.equal(menu.firstElementChild.getAttribute('data-dxl-avatar'), 'true');
+    page.evaluate(REMOVE_EXPRESSION);
+    assertRestored();
+  }
+});
+
 test('Mock CDP 端到端测试：injectOnce、watch 自动挂载/热重载、removeOnce 清理与未运行容错', async () => {
   const domMap = new Map();
   const server = await startMockCdpServer({

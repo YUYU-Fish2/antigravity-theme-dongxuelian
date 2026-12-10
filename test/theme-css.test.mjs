@@ -5,6 +5,20 @@ import { buildThemeCss } from '../src/assets.js';
 const ROOT = new URL('../', import.meta.url);
 const css = buildThemeCss({ rootDir: ROOT });
 
+test('新版应用菜单只隐藏头像旁的首个 SVG，并匹配原 Logo 尺寸', () => {
+  const host = 'body.theme-light [data-testid="app-logo-menu-trigger"]';
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .map(([, selector, declarations]) => [selector.replace(/\/\*[\s\S]*?\*\//g, '').trim(), declarations])
+    .filter(([selector]) => selector.includes('app-logo-menu-trigger'));
+  assert.deepEqual(rules.filter(([, body]) => /display:\s*none/.test(body)).map(([selector]) => selector),
+    [host + ':has(> [data-dxl-avatar="true"]) > svg:first-of-type']);
+  for (const suffix of [' > [data-dxl-avatar]', ' > [data-dxl-avatar] > img']) {
+    const body = rules.find(([selector]) => selector === host + suffix)?.[1] || '';
+    assert.match(body, /width:\s*22px/);
+    assert.match(body, /height:\s*22px/);
+  }
+});
+
 test('样式严格限定于浅色模式且不含禁用属性', () => {
   assert.ok(css.includes('html:has(> body.theme-light)'), '缺少 html:has(> body.theme-light) 令牌作用域');
   assert.ok(css.includes('body.theme-light'), '缺少 body.theme-light 作用域');
