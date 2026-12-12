@@ -414,7 +414,7 @@ export function buildAsarHookModuleSource() {
     "  if (!contents || typeof contents.on !== 'function' || contents.isDestroyed?.()) {",
     '    return;',
     '  }',
-    "  if (typeof contents.getType === 'function' && contents.getType() === 'webview') {",
+    "  if (typeof contents.getType === 'function' && contents.getType() !== 'window') {",
     '    return;',
     '  }',
     '  let docGen = 0;',

@@ -2,10 +2,12 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,
+  chmodSync,
   closeSync,
   openSync,
   writeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -128,27 +130,19 @@ export function getPayloadCacheFastPath(cacheFile) {
   return cacheFile.endsWith('.json') ? `${cacheFile.slice(0, -5)}.fast.js` : `${cacheFile}.fast.js`;
 }
 
+function validDigest(value) {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value);
+}
+
+function verifiedScript(script, digest) {
+  return typeof script === 'string' && script.length > 0 && validDigest(digest) &&
+    createHash('sha256').update(script).digest('hex') === digest.toLowerCase();
+}
+
 function readOptionalFastScript(cacheFile, cached) {
-  if (
-    typeof cached?.fastScriptFile !== 'string' ||
-    !cached.fastScriptFile ||
-    typeof cached?.fastScriptSha256 !== 'string' ||
-    !cached.fastScriptSha256
-  ) {
-    return '';
-  }
-  try {
-    const fastScript = readFileSync(join(dirname(cacheFile), basename(cached.fastScriptFile)), 'utf8');
-    if (
-      fastScript &&
-      createHash('sha256').update(fastScript).digest('hex') === cached.fastScriptSha256.toLowerCase()
-    ) {
-      return fastScript;
-    }
-  } catch {
-    // 骨架缓存缺失或损坏时自动降级为单阶段完整注入，不触发完整重编译
-  }
-  return '';
+  if (!cached.fastScriptFile || !validDigest(cached.fastScriptSha256)) return '';
+  const script = readFileSync(join(dirname(cacheFile), basename(cached.fastScriptFile)), 'utf8');
+  return verifiedScript(script, cached.fastScriptSha256) ? script : '';
 }
 
 /**
@@ -163,7 +157,7 @@ export function readHotFastPayloadCache({ resolvedRoot, avatar, shift, i18n, sno
   }
   try {
     const cached = JSON.parse(readFileSync(cacheFile, 'utf8'));
-    if (!cached || cached.fingerprint !== fingerprint || typeof cached.version !== 'string') {
+    if (cached?.fingerprint !== fingerprint || typeof cached.version !== 'string' || !validDigest(cached.scriptSha256)) {
       return { fingerprint, fastScript: '', version: null };
     }
     const fastScript = readOptionalFastScript(cacheFile, cached);
@@ -189,23 +183,16 @@ export function readHotPayloadCache({ resolvedRoot, avatar, shift, i18n, snow = 
     if (!cached || cached.fingerprint !== fingerprint || typeof cached.version !== 'string') {
       return { fingerprint, payload: null };
     }
-    let script = cached.script;
-    const isTwoFile = typeof cached.scriptFile === 'string' && cached.scriptFile;
-    if (isTwoFile) {
-      if (typeof cached.scriptSha256 !== 'string' || !cached.scriptSha256) {
-        return { fingerprint, payload: null };
-      }
-      script = readFileSync(join(dirname(cacheFile), basename(cached.scriptFile)), 'utf8');
-      if (!script) return { fingerprint, payload: null };
+    if (!validDigest(cached.scriptSha256)) return { fingerprint, payload: null };
+    const script = cached.scriptFile
+      ? readFileSync(join(dirname(cacheFile), basename(cached.scriptFile)), 'utf8')
+      : cached.script;
+    if (!verifiedScript(script, cached.scriptSha256)) return { fingerprint, payload: null };
+    const fastScript = readOptionalFastScript(cacheFile, cached);
+    if (!fastScript && ('fastScriptFile' in cached || 'fastScriptSha256' in cached)) {
+      return { fingerprint, payload: null };
     }
-    if (typeof script === 'string' && (
-      (!isTwoFile && !Object.hasOwn(cached, 'scriptSha256')) ||
-      (typeof cached.scriptSha256 === 'string' &&
-        createHash('sha256').update(script).digest('hex') === cached.scriptSha256.toLowerCase())
-    )) {
-      const fastScript = readOptionalFastScript(cacheFile, cached);
-      return { fingerprint, payload: { css: '', script, fastScript, version: cached.version, fromCache: true } };
-    }
+    return { fingerprint, payload: { css: '', script, fastScript, version: cached.version, fromCache: true } };
   } catch {
     // 缓存损坏时回退重新编译
   }
@@ -239,16 +226,21 @@ export function warnIfConflicts(evalResult, pageLabel, logger) {
 export async function injectPageSession(
   session,
   script,
-  { pageLabel = '', logger, deferNewDocument = false, escapedScript, scheduleRegister } = {},
+  { pageLabel = '', logger, deferNewDocument = false, escapedScript, scheduleRegister, canRegister } = {},
 ) {
   const escaped = escapedScript ?? JSON.stringify(script);
-  const evaluate = () => session.evaluateRaw ? session.evaluateRaw(escaped) : session.evaluate(script);
-  const register = () => session.sendRaw
-    ? session.sendRaw('Page.addScriptToEvaluateOnNewDocument', '{"source":' + escaped + '}')
-    : session.send('Page.addScriptToEvaluateOnNewDocument', { source: script });
+  const evalResult = await (session.evaluateRaw ? session.evaluateRaw(escaped) : session.evaluate(script));
+  if (evalResult?.injected === false || evalResult?.skipped) {
+    return { evalResult, skipped: true, scriptId: null, registerPromise: null };
+  }
+  warnIfConflicts(evalResult, pageLabel, logger);
+  const register = async () => {
+    if (canRegister && !canRegister()) return null;
+    return session.sendRaw
+      ? session.sendRaw('Page.addScriptToEvaluateOnNewDocument', '{"source":' + escaped + '}')
+      : session.send('Page.addScriptToEvaluateOnNewDocument', { source: script });
+  };
   if (deferNewDocument) {
-    const evalResult = await evaluate();
-    warnIfConflicts(evalResult, pageLabel, logger);
     const runRegister = typeof scheduleRegister === 'function' ? () => scheduleRegister(register) : register;
     const registerPromise = runRegister()
       .then((registered) => registered?.identifier ?? null)
@@ -260,9 +252,7 @@ export async function injectPageSession(
     };
   }
 
-  // 单次 CLI 注入结束后立即关闭连接，需等待两项命令均完成后再返回
-  const [evalResult, registered] = await Promise.all([evaluate(), register()]);
-  warnIfConflicts(evalResult, pageLabel, logger);
+  const registered = await register();
   return {
     evalResult,
     scriptId: registered?.identifier ?? null,
@@ -280,6 +270,29 @@ export function unlinkQuietly(filePath) {
   }
 }
 
+export function ensurePrivateDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!lstatSync(dir).isDirectory()) throw new Error(`运行目录不得为符号链接：${dir}`);
+  if (process.platform !== 'win32') chmodSync(dir, 0o700);
+}
+
+export function restrictPrivateFile(file) {
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isFile()) throw new Error(`私有文件必须为普通文件：${file}`);
+  if (process.platform !== 'win32') chmodSync(file, 0o600);
+}
+
+function readPid(pidFile) {
+  try {
+    if (!pidFile || !lstatSync(pidFile, { throwIfNoEntry: false })?.isFile()) return null;
+    const raw = readFileSync(pidFile, 'utf8').trim();
+    return /^[1-9]\d*$/.test(raw) && Number(raw) <= 0x7fffffff ? Number(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 仅在 PID 文件内容确属指定进程时才删除，避免旧进程退出时误删新守护写入的 PID。
  * @param {string} pidFile
@@ -290,8 +303,7 @@ export function unlinkPidFileIfOwned(pidFile, ownerPid = process.pid) {
     return false;
   }
   try {
-    const recorded = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
-    if (recorded === ownerPid) {
+    if (readPid(pidFile) === ownerPid) {
       unlinkSync(pidFile);
       return true;
     }
@@ -314,228 +326,119 @@ export function isProcessAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err?.code === 'EPERM';
+    return err?.code !== 'ESRCH';
   }
 }
 
 /**
- * 校验 `ELECTRON_RUN_AS_NODE=1` 拉起的 Antigravity/Electron 进程命令行是否属于本主题守护/Sidecar，
- * 严禁将 Antigravity GUI 主进程或渲染进程误判为本主题进程。
- * @param {string} cmdLine
- * @returns {boolean}
+ * 只识别入口脚本，避免把其他服务的参数、-e 代码或 Electron 子进程当成本项目。
+ * Linux 直接使用 /proc 中保留参数边界的 argv。
  */
-export function isOurElectronNodeCommandLine(cmdLine) {
-  if (!cmdLine) {
-    return false;
+export function isOurElectronNodeCommandLine(cmdLine, scriptPath) {
+  const argv = Array.isArray(cmdLine) ? cmdLine : (cmdLine?.match(/(?:[^\s"]+|"[^"]*")+/g) || [])
+    .map((arg) => arg.replace(/^"([^"]*)"$/, '$1'));
+  const [exe, ...args] = argv;
+  if (!exe || args.some((arg) => /^--(?:type=|remote-debugging-port)/i.test(arg))) return false;
+  let i = 0;
+  while (/^--(?:max-(?:semi|old)-space-size=\d+|import=.+)$/.test(args[i])) i++;
+  const entry = args[i];
+  if (!entry) return false;
+  const normalize = (path) => process.platform === 'win32' ? path.replaceAll('\\', '/').toLowerCase() : path;
+  if (scriptPath && normalize(entry) === normalize(scriptPath)) {
+    return /\/(?:bin\/watch\.js|sidecars\/theme\/main\.mjs)$/.test(normalize(entry));
   }
-  const lower = String(cmdLine).toLowerCase();
-  if (lower.includes('--type=') || lower.includes('--remote-debugging-port')) {
-    return false;
+  const path = entry.replaceAll('\\', '/');
+  if (path === 'main.mjs' || path === './main.mjs') {
+    // PID 操作需要项目专属标识，旧版 SDK 和堆参数只用于兼容旧版命令行探测。
+    if (scriptPath) return basename(scriptPath) === 'main.mjs' && args[i + 1] === '--dxl-sidecar';
+    return args[i + 1] === '--dxl-sidecar' ||
+      (args.slice(0, i).some((arg) => arg.endsWith('sidecar_sdk/register_loader.js')) &&
+        args.includes('--max-semi-space-size=1') && args.includes('--max-old-space-size=24'));
   }
-  const hasMainEntry = /(?:^|[\s"'\\/])main\.mjs(?:\s|["']|$)/.test(lower);
-  // 1. 完整路径指向本主题插件 Sidecar（兼容 sidecars/theme/main.mjs 与 sidecar/main.mjs）
-  if (/[\\/]antigravity-theme-dongxuelian[\\/]sidecars?(?:[\\/][^\\/\s"']+)?[\\/]main\.mjs(?:\s|["']|$)/.test(lower)) {
-    return true;
-  }
-  // 2. 带本主题专属标识参数 --dxl-sidecar 的相对路径入口（Antigravity 2.x 以 cwd=sidecars/theme 启动 main.mjs）
-  if (hasMainEntry && /(?:^|\s)--dxl-sidecar(?:\s|$)/.test(lower)) {
-    return true;
-  }
-  // 3. 向后兼容旧版 sidecar.json 已启动的真机 Sidecar（相对 main.mjs + sidecar_sdk + 专属 1/24MB 双堆参数）
-  if (
-    hasMainEntry &&
-    lower.includes('sidecar_sdk/register_loader.js') &&
-    lower.includes('--max-semi-space-size=1') &&
-    lower.includes('--max-old-space-size=24')
-  ) {
-    return true;
-  }
-  // 4. 本主题独立后台守护脚本（要求命令行包含本主题路径特征，或由 Antigravity 宿主以 --daemon 方式拉起）
-  return (
-    /[\\/]bin[\\/]watch\.js(?:\s|["']|$)/.test(lower) &&
-    (lower.includes('dongxuelian') ||
-      lower.includes('主题开发') ||
-      (lower.includes('--daemon') && lower.includes('antigravity')))
-  );
+  if (scriptPath) return false;
+  return /\/antigravity-theme-dongxuelian\/sidecars?\/(?:theme\/)?main\.mjs$/i.test(path) ||
+    (/\/bin\/watch\.js$/i.test(path) &&
+      (normalize(entry) === normalize(join(DEFAULT_ROOT, 'bin', 'watch.js')) ||
+        (/[/\\]antigravity(?:\.exe)?$/i.test(exe) && args[i + 1] === '--daemon')));
 }
 
-/**
- * 探测指定 PID 的进程类型。
- * @param {number} pid
- * @returns {'node'|'other'|'dead'|'unknown'} `unknown` 表示进程存活但无法确认其映像（探测命令失败或超时）
- */
-export function getNodeProcessStatus(pid) {
-  if (!isProcessAlive(pid)) {
-    return 'dead';
-  }
+/** @returns {'node'|'other'|'dead'|'unknown'} */
+export function getNodeProcessStatus(pid, scriptPath) {
+  if (!isProcessAlive(pid)) return 'dead';
   try {
+    let name, command;
     if (process.platform === 'win32') {
-      const out = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 2000,
-      });
-      if (!out.includes(`"${pid}"`)) {
-        // tasklist 未列出该 PID：进程已退出
-        return isProcessAlive(pid) ? 'unknown' : 'dead';
-      }
-      const lower = out.toLowerCase();
-      if (lower.includes('"node.exe"')) {
-        return 'node';
-      }
-      // Antigravity 2.x 通过 agy-node.cmd 以 ELECTRON_RUN_AS_NODE=1 拉起 Sidecar，映像名为 Antigravity.exe/electron.exe
-      if (lower.includes('"antigravity.exe"') || lower.includes('"electron.exe"')) {
-        try {
-          const cmdLine = execFileSync(
-            'powershell.exe',
-            [
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue).CommandLine`,
-            ],
-            {
-              encoding: 'utf8',
-              windowsHide: true,
-              timeout: 3000,
-            },
-          ).trim();
-          if (!cmdLine) {
-            return isProcessAlive(pid) ? 'unknown' : 'dead';
-          }
-          return isOurElectronNodeCommandLine(cmdLine) ? 'node' : 'other';
-        } catch {
-          return 'unknown';
-        }
-      }
-      return 'other';
-    }
-    if (process.platform === 'linux' && existsSync(`/proc/${pid}/comm`)) {
-      const comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim().toLowerCase();
-      if (comm.startsWith('node')) {
-        return 'node';
-      }
-      if (comm.includes('antigravity') || comm.includes('electron')) {
-        try {
-          const cmdLine = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0+/g, ' ').trim();
-          return isOurElectronNodeCommandLine(cmdLine) ? 'node' : 'other';
-        } catch {
-          return 'unknown';
-        }
-      }
-      return 'other';
-    }
-    const out = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], {
-      encoding: 'utf8',
-      timeout: 2000,
-    });
-    const comm = basename(out.trim()).toLowerCase();
-    if (comm.startsWith('node')) {
-      return 'node';
-    }
-    if (comm.includes('antigravity') || comm.includes('electron')) {
-      try {
-        const args = execFileSync('ps', ['-p', String(pid), '-o', 'args='], {
-          encoding: 'utf8',
-          timeout: 2000,
-        }).trim();
-        return isOurElectronNodeCommandLine(args) ? 'node' : 'other';
-      } catch {
-        return 'unknown';
+      // 同一次 CIM 查询读取映像和命令行；显式 UTF-8 避免中文安装路径被本机代码页破坏。
+      const output = execFileSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ' +
+        `Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop | ` +
+        'Select-Object Name,CommandLine | ConvertTo-Json -Compress',
+      ], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
+      const info = JSON.parse(output.trim());
+      name = info.Name;
+      command = info.CommandLine;
+    } else if (process.platform === 'linux') {
+      name = readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+      command = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+    } else {
+      const ps = (field) => execFileSync('ps', ['-ww', '-p', String(pid), '-o', field + '='],
+        { encoding: 'utf8', timeout: 2000 }).trim();
+      const comm = ps('comm');
+      name = basename(comm);
+      command = ps('args');
+      // ps 以空格拼接 argv，恢复带空格的已知路径。
+      if (command.startsWith(comm + ' ')) command = '"' + comm + '"' + command.slice(comm.length);
+      if (scriptPath && scriptPath.includes(' ')) {
+        command = (command + ' ').replace(' ' + scriptPath + ' ', () => ' "' + scriptPath + '" ').trimEnd();
       }
     }
-    return 'other';
+    if (!name || !command || !command.length) return 'unknown';
+    if (!/^(?:node(?:js)?|electron|antigravity)(?:\.exe)?$/i.test(name)) return 'other';
+    return isOurElectronNodeCommandLine(command, scriptPath) ? 'node' : 'other';
   } catch {
-    return 'unknown';
+    return isProcessAlive(pid) ? 'unknown' : 'dead';
   }
 }
 
-/**
- * 判断指定 PID 是否为存活中的 Node 进程（避免重启后 PID 复用导致误判或误杀）。
- * @param {number} pid
- * @param {object} [options]
- * @param {boolean} [options.assumeOnUnknown] 无法确认进程映像时的返回值（默认 true：保守视为仍在运行）
- * @returns {boolean}
- */
-export function isNodeProcessPid(pid, { assumeOnUnknown = true } = {}) {
-  const status = getNodeProcessStatus(pid);
-  if (status === 'unknown') {
-    return assumeOnUnknown;
-  }
-  return status === 'node';
+export function isNodeProcessPid(pid, { assumeOnUnknown = false, scriptPath } = {}) {
+  const status = getNodeProcessStatus(pid, scriptPath);
+  return status === 'node' || (status === 'unknown' && assumeOnUnknown);
 }
 
-/**
- * 读取 `.watch.pid` 文件中记录的存活 Node 进程 PID；若进程已退出或已被其他程序复用则清理文件。
- * @param {string} pidFile
- * @param {object} [options]
- * @param {boolean} [options.assumeOnUnknown] 无法确认进程映像时是否仍视为守护进程（默认 true，避免重复拉起）
- * @returns {number|null}
- */
-export function readLiveWatcherPid(pidFile, { assumeOnUnknown = true } = {}) {
-  if (!pidFile || !existsSync(pidFile)) {
-    return null;
-  }
-  let parsedPid = null;
-  try {
-    const pidText = readFileSync(pidFile, 'utf8').trim();
-    const candidate = Number.parseInt(pidText, 10);
-    if (Number.isInteger(candidate) && candidate > 0) {
-      parsedPid = candidate;
-    }
-  } catch {
-    return null;
-  }
-  if (!parsedPid) {
-    unlinkQuietly(pidFile);
-    return null;
-  }
-  const status = getNodeProcessStatus(parsedPid);
-  if (status === 'dead' || status === 'other') {
-    unlinkPidFileIfOwned(pidFile, parsedPid);
-    return null;
-  }
-  if (status === 'unknown' && !assumeOnUnknown) {
-    return null;
-  }
-  return parsedPid;
+function watcherEntry(pidFile) {
+  return resolve(dirname(pidFile), 'bin', 'watch.js');
 }
 
-export function tryStopWatcherByPidFile(pidFile, logger) {
-  // 发送终止信号前必须确认是 Node/本主题 Sidecar 进程：无法确认时宁可不杀，避免误伤复用 PID 的其他程序
-  const pid = readLiveWatcherPid(pidFile, { assumeOnUnknown: false });
-  if (!pid) {
-    let unverifiedPid = null;
-    if (existsSync(pidFile)) {
-      try {
-        const candidate = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
-        if (Number.isInteger(candidate) && candidate > 0 && isProcessAlive(candidate)) {
-          unverifiedPid = candidate;
-        }
-      } catch {
-        // 忽略读取异常
-      }
-      logger?.warn?.('[冬雪莲] 无法确认 .watch.pid 记录的进程身份，已跳过停止操作。');
-    }
-    return { signaled: false, pid: unverifiedPid, unverifiedAlive: Boolean(unverifiedPid) };
+export function readLiveWatcherPid(pidFile, { assumeOnUnknown = false, scriptPath } = {}) {
+  const pid = readPid(pidFile);
+  if (!pid) return null;
+  const status = getNodeProcessStatus(pid, scriptPath || watcherEntry(pidFile));
+  if (status === 'dead') unlinkPidFileIfOwned(pidFile, pid);
+  return status === 'node' || (status === 'unknown' && assumeOnUnknown) ? pid : null;
+}
+
+export function tryStopWatcherByPidFile(pidFile, logger, scriptPath) {
+  const pid = readPid(pidFile);
+  if (!pid) return { signaled: false, pid: null, unverifiedAlive: false };
+  const status = getNodeProcessStatus(pid, scriptPath || watcherEntry(pidFile));
+  if (status === 'dead') {
+    unlinkPidFileIfOwned(pidFile, pid);
+    return { signaled: false, pid, unverifiedAlive: false };
   }
-  let signaled = false;
-  // 仅当 PID 文件仍归属该 PID 时才清理并发送停止信号，防止并发新实例覆写后被误删或误杀
-  if (!unlinkPidFileIfOwned(pidFile, pid)) {
-    return { signaled: false, pid: null, unverifiedAlive: false };
+  if (status !== 'node' || pid === process.pid || readPid(pidFile) !== pid) {
+    logger?.warn?.(`[冬雪莲] 无法确认 ${pidFile} 的进程归属，跳过停止操作。`);
+    return { signaled: false, pid, unverifiedAlive: true };
   }
   try {
-    if (pid !== process.pid && getNodeProcessStatus(pid) === 'node') {
-      process.kill(pid, 'SIGTERM');
-      signaled = true;
-      logger?.log?.(`[冬雪莲] 已向监听进程 (PID ${pid}) 发送停止信号。`);
-    }
+    process.kill(pid, 'SIGTERM');
   } catch (err) {
-    if (err?.code === 'ESRCH') {
-      unlinkPidFileIfOwned(pidFile, pid);
-    }
+    cleanupExitedPidFile(pidFile, pid);
+    logger?.warn?.(`[冬雪莲] 停止监听进程 (PID ${pid}) 失败：${err.message}`);
+    return { signaled: false, pid, unverifiedAlive: isProcessAlive(pid) };
   }
-  return { signaled, pid, unverifiedAlive: false };
+  logger?.log?.(`[冬雪莲] 已向监听进程 (PID ${pid}) 发送停止信号。`);
+  return { signaled: true, pid, unverifiedAlive: false };
 }
 
 export function cleanupExitedPidFile(pidFile, pid) {
@@ -568,6 +471,7 @@ export function rotateLogIfNeeded(logFile, maxBytes = 512 * 1024) {
  * @returns {{ log: (msg: any) => void, warn: (msg: any) => void, error: (msg: any) => void }}
  */
 export function createDaemonLogger(logFile, { maxBytes = 512 * 1024 } = {}) {
+  restrictPrivateFile(logFile);
   rotateLogIfNeeded(logFile, maxBytes);
   const writeLine = (level, args) => {
     const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -575,7 +479,7 @@ export function createDaemonLogger(logFile, { maxBytes = 512 * 1024 } = {}) {
     try {
       // 守护进程常驻期间也要轮转（日志写入频率很低，逐行 stat 的开销可忽略）
       rotateLogIfNeeded(logFile, maxBytes);
-      appendFileSync(logFile, `[${ts}] [${level}] ${text}\n`, 'utf8');
+      appendFileSync(logFile, `[${ts}] [${level}] ${text}\n`, { mode: 0o600 });
     } catch {
       // 忽略日志写入失败
     }
@@ -660,6 +564,7 @@ export async function startWatch(options = {}) {
   let initialPayload = payloadCacheFile ? null : await compilePayload();
   let payloadVersion = 0;
   const attached = new Map();
+  const pendingPageIds = new Set();
   let stopped = false;
   let browserSession = null;
   let browserEndpointKey = null;
@@ -681,12 +586,50 @@ export async function startWatch(options = {}) {
 
   try {
     mkdirSync(dirname(pidFile), { recursive: true });
-    writeFileSync(pidFile, `${process.pid}\n`, 'utf8');
+    restrictPrivateFile(pidFile);
+    writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
   } catch (err) {
     logger.warn(`[冬雪莲] 写入 PID 文件失败（${pidFile}）：${err.message}`);
   } finally {
     onPidWritten?.();
   }
+
+  const unregister = async (entry) => {
+    if (!entry.scriptId || entry.session.closed) return;
+    const identifier = entry.scriptId;
+    await entry.session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+    entry.scriptId = null;
+  };
+
+  const detach = async (pageId, entry) => {
+    if (attached.get(pageId) !== entry) return;
+    attached.delete(pageId);
+    // 导航可能早于预注册响应，拿到 identifier 后再关闭该会话。
+    await entry.registerPromise?.catch(() => {});
+    await unregister(entry).catch((err) => {
+      logger.warn(`[冬雪莲] 撤销页面预注册失败（${pageId}）：${err.message}`);
+    });
+    await entry.session.close().catch(() => {});
+  };
+
+  // 热重载和注册失败补试均须重新确认当前文档，不能沿用上一次的宿主判定。
+  const refreshPage = async (pageId, entry, payload) => {
+    const active = () => !stopped && attached.get(pageId) === entry && !entry.session.closed;
+    while (entry.registerPromise) await entry.registerPromise;
+    if (!active()) return false;
+    entry.registerPromise = (async () => {
+      await unregister(entry);
+      if (!active()) return false;
+      const { skipped, scriptId } = await injectPageSession(entry.session, payload.script, {
+        escapedScript: payload.escapedScript, canRegister: active,
+      });
+      entry.scriptId = scriptId;
+      entry.docScriptFailed = !scriptId;
+      return !skipped;
+    })().finally(() => { entry.registerPromise = null; });
+    if (!await entry.registerPromise) await detach(pageId, entry);
+    return active();
+  };
 
   const runReinjectPass = async () => {
     if (stopped) {
@@ -703,32 +646,18 @@ export async function startWatch(options = {}) {
     }
 
     let updated = 0;
-    const escapedScript = JSON.stringify(payload.script);
+    payload.escapedScript = JSON.stringify(payload.script);
     await mapWithConcurrency(Array.from(attached.entries()), 4, async ([pageId, entry]) => {
       if (stopped) {
         return;
       }
       try {
-        if (entry.registerPromise) {
-          await entry.registerPromise;
-        }
-        if (entry.scriptId) {
-          await entry.session
-            .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.scriptId })
-            .catch(() => {});
-        }
-        const registered = await entry.session.sendRaw(
-          'Page.addScriptToEvaluateOnNewDocument', '{"source":' + escapedScript + '}',
-        );
-        entry.scriptId = registered?.identifier ?? null;
-        entry.docScriptFailed = !entry.scriptId;
-        await entry.session.evaluateRaw(escapedScript);
+        if (!await refreshPage(pageId, entry, payload)) return;
         entry.payloadVersion = payloadVersion;
         updated += 1;
       } catch (err) {
         logger.warn(`[冬雪莲] 热更新页面 ${pageId} 失败：${err.message}`);
-        attached.delete(pageId);
-        await entry.session.close().catch(() => {});
+        await detach(pageId, entry);
       }
     });
     logger.log(`[冬雪莲] 检测到配置或样式变更，已热重载 ${updated} 个页面。`);
@@ -776,14 +705,14 @@ export async function startWatch(options = {}) {
       const onTargetUpdate = (detail) => {
         if (stopped) return;
         const info = detail?.targetInfo;
-        const existing = info?.targetId ? attached.get(info.targetId) : null;
-        if (
-          info?.type === 'page' &&
-          isAntigravityAppUrl(info.url) &&
-          (!existing || existing.docScriptFailed)
-        ) {
-          void syncNow();
+        if (!info?.targetId) return;
+        const existing = attached.get(info.targetId);
+        if (info.type !== 'page' || !isAntigravityAppUrl(info.url)) {
+          pendingPageIds.delete(info.targetId);
+          if (existing) return detach(info.targetId, existing);
+          return;
         }
+        if (!existing || existing.docScriptFailed) void syncNow();
       };
       session.on('Target.targetCreated', onTargetUpdate);
       session.on('Target.targetInfoChanged', onTargetUpdate);
@@ -912,7 +841,6 @@ export async function startWatch(options = {}) {
 
         const escapedFastScript = fastScript ? JSON.stringify(fastScript) : '';
         const versionAtInject = payloadVersion;
-        const pendingPageIds = new Set();
         let hadPageFailure = false;
         let activeRegisters = 0;
         const registerWaiters = [];
@@ -968,6 +896,10 @@ export async function startWatch(options = {}) {
                 ? session.evaluateRaw(escapedFastScript)
                 : session.evaluate(fastScript);
               const fastRes = await runFast.catch(() => null);
+              if (fastRes?.injected === false) {
+                await session.close().catch(() => {});
+                return;
+              }
               if (fastRes?.fastPainted) {
                 fastAppliedOnPage = true;
               }
@@ -979,19 +911,26 @@ export async function startWatch(options = {}) {
               }
             }
             const full = await getFullPayload();
-            if (stopped || session.closed) {
-              if (!stopped) hadPageFailure = true;
+            if (stopped || session.closed || !pendingPageIds.has(page.id)) {
+              if (!stopped && session.closed) hadPageFailure = true;
               await rollbackFastIfOwned();
               await session.close().catch(() => {});
               return;
             }
-            const { scriptId, registerPromise } = await injectPageSession(session, full.script, {
+            const { skipped, scriptId, registerPromise } = await injectPageSession(session, full.script, {
               pageLabel: page.title || page.id,
               logger,
               deferNewDocument: true,
               escapedScript: full.escapedScript,
               scheduleRegister,
+              canRegister: () => !stopped && (registeredEntry
+                ? attached.get(page.id) === registeredEntry : pendingPageIds.has(page.id)),
             });
+            if (skipped || !pendingPageIds.has(page.id)) {
+              await rollbackFastIfOwned();
+              await session.close().catch(() => {});
+              return;
+            }
             fastAppliedOnPage = false;
             if (stopped || session.closed) {
               await session.close().catch(() => {});
@@ -1013,22 +952,15 @@ export async function startWatch(options = {}) {
             };
             registeredEntry = entry;
             if (registerPromise) {
-              entry.registerPromise = registerPromise.then(async (id) => {
-                if (!id && !stopped && attached.get(page.id) === entry && !session.closed) {
-                  // 首次异步预注册失败时补试一次，防止刷新后静默丢失主题
-                  try {
-                    const retryReg = session.sendRaw
-                      ? await session.sendRaw('Page.addScriptToEvaluateOnNewDocument', '{"source":' + full.escapedScript + '}')
-                      : await session.send('Page.addScriptToEvaluateOnNewDocument', { source: full.script });
-                    id = retryReg?.identifier ?? null;
-                  } catch {
-                    logger.warn(`[冬雪莲] 页面新文档预注册失败（${page.title || page.id}），刷新后将由监听重新补注。`);
-                  }
-                }
+              entry.registerPromise = registerPromise.then((id) => {
                 entry.scriptId = id;
                 entry.docScriptFailed = !id && !stopped && !session.closed;
                 entry.registerPromise = null;
-                return id;
+                if (entry.docScriptFailed) {
+                  void refreshPage(page.id, entry, full).catch(() => {
+                    logger.warn(`[冬雪莲] 页面新文档预注册失败（${page.title || page.id}），刷新后将由监听重新补注。`);
+                  });
+                }
               });
             }
             attached.set(page.id, entry);
@@ -1051,19 +983,7 @@ export async function startWatch(options = {}) {
             await mapWithConcurrency(needDocRetry, 4, async ([pageId, entry]) => {
               if (stopped || attached.get(pageId) !== entry || entry.session.closed) return;
               try {
-                const retryReg = entry.session.sendRaw
-                  ? await entry.session.sendRaw('Page.addScriptToEvaluateOnNewDocument', '{"source":' + fullForRetry.escapedScript + '}')
-                  : await entry.session.send('Page.addScriptToEvaluateOnNewDocument', { source: fullForRetry.script });
-                if (retryReg?.identifier) {
-                  entry.scriptId = retryReg.identifier;
-                  // 补注当前文档，避免在预注册缺失期间已完成刷新的页面停留在无主题状态
-                  if (entry.session.evaluateRaw) {
-                    await entry.session.evaluateRaw(fullForRetry.escapedScript);
-                  } else {
-                    await entry.session.evaluate(fullForRetry.script);
-                  }
-                  entry.docScriptFailed = false;
-                }
+                await refreshPage(pageId, entry, fullForRetry);
               } catch {
                 // 下次目标变化或同步时再补试
               }
@@ -1392,9 +1312,7 @@ export async function startWatch(options = {}) {
           }
           if (entry.scriptId && !entry.session.closed) {
             await Promise.race([
-              entry.session
-                .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.scriptId })
-                .catch(() => {}),
+              unregister(entry),
               new Promise((r) => setTimeout(r, 300)),
             ]);
           }
@@ -1567,7 +1485,7 @@ async function acquirePidLock(pidFile, { timeoutMs = 5000 } = {}) {
   const deadline = Date.now() + timeoutMs;
 
   const createLock = () => {
-    const fd = openSync(lockFile, 'wx');
+    const fd = openSync(lockFile, 'wx', 0o600);
     try {
       writeSync(fd, `${process.pid}\n`, null, 'utf8');
     } finally {
@@ -1600,7 +1518,7 @@ async function acquirePidLock(pidFile, { timeoutMs = 5000 } = {}) {
       const ageMs = Date.now() - statSync(lockFile).mtimeMs;
       if (Number.isInteger(lockPid) && lockPid > 0) {
         if (lockPid !== process.pid) {
-          const status = getNodeProcessStatus(lockPid);
+          const status = getNodeProcessStatus(lockPid, watcherEntry(pidFile));
           if (status === 'dead' || status === 'other' || (status === 'unknown' && ageMs > 10000)) {
             stale = true;
           }
@@ -1643,7 +1561,7 @@ export async function watchLoop(options = {}) {
   try {
     if (options.ifNotRunning) {
       releasePidLock = await acquirePidLock(pidFile);
-      const livePid = readLiveWatcherPid(pidFile);
+      const livePid = readLiveWatcherPid(pidFile, { assumeOnUnknown: true });
       if (livePid && livePid !== process.pid) {
         logger.log(`[冬雪莲] 监听进程已在运行 (PID ${livePid})，跳过重复启动。`);
         return;
@@ -1654,6 +1572,7 @@ export async function watchLoop(options = {}) {
       }
     }
 
+    if (options.payloadCacheFile === undefined) ensurePrivateDir(join(resolvedRoot, '.runtime'));
     controller = await startWatch({
       ...options,
       payloadCacheFile: options.payloadCacheFile === undefined

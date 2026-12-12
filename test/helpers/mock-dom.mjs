@@ -151,6 +151,10 @@ export class MockElement {
     return this.attributes.has(name) ? this.attributes.get(name) : null;
   }
 
+  getAttributeNames() {
+    return [...this.attributes.keys()];
+  }
+
   removeAttribute(name) {
     this.attributes.delete(name);
   }
@@ -533,6 +537,8 @@ export function createMockAntigravityPage({ light = true } = {}) {
 
   const sandbox = vm.createContext({
     window: windowObj,
+    URL,
+    location: new URL('https://127.0.0.1:50000/'),
     document,
     NodeFilter,
     MutationObserver: MockMutationObserver,

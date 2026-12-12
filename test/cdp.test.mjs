@@ -12,6 +12,7 @@ import { buildThemeCss, loadThemeAssets } from '../src/assets.js';
 import {
   CdpSession,
   REMOVE_EXPRESSION,
+  buildFastPaintScript,
   buildInjectScript,
   compactInjectCss,
   compactInjectJs,
@@ -22,7 +23,7 @@ import {
 } from '../src/cdp.js';
 import { MiniWebSocket, httpGetJson } from '../src/net.js';
 import { assertLocalCdpWsUrl } from '../src/cdp-client.js';
-import { cleanupExitedPidFile, computePayloadFingerprint, isOurElectronNodeCommandLine } from '../src/watch.js';
+import { cleanupExitedPidFile, computePayloadFingerprint, injectPageSession, isOurElectronNodeCommandLine } from '../src/watch.js';
 import { getPayloadCacheScriptPath, injectOnce, parseCliArgs, prepareRuntimePayload, removeOnce, startWatch } from '../src/runner.js';
 import { startMockCdpServer } from './helpers/mock-cdp.mjs';
 import { createMockAntigravityPage } from './helpers/mock-dom.mjs';
@@ -568,6 +569,7 @@ test('document-start 场景下在 head/body 就绪后自动迁移样式至 head 
   const page = createMockAntigravityPage({ light: true });
   const savedHead = page.elements.head;
   const savedBody = page.elements.body;
+  page.window.electronNative = {}; // 已由 preload 确认宿主，允许在 body 出现前上色
   savedHead.remove();
   savedBody.remove();
   page.document.head = null;
@@ -678,7 +680,10 @@ test('startWatch 监听目录变化支持新建 user/i18n.override.json 热重�
     }
 
     // 模拟仍在运行的外部监听进程 + .watch.pid，验证 removeOnce 在终止进程后清理残留 .watch.pid
-    dummyChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+    const entry = join(dir, 'bin', 'watch.js');
+    mkdirSync(join(dir, 'bin'));
+    writeFileSync(entry, 'setInterval(() => {}, 1000);');
+    dummyChild = spawn(process.execPath, [entry, '--daemon'], { stdio: 'ignore' });
     writeFileSync(pidFile, `${dummyChild.pid}\n`, 'utf8');
     const exitPromise = new Promise((resolveExit) => {
       dummyChild.once('exit', resolveExit);
@@ -701,15 +706,208 @@ test('startWatch 监听目录变化支持新建 user/i18n.override.json 热重�
   }
 });
 
+test('旧版内联载荷缺失或伪造 SHA-256 时重新编译并修复缓存', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dxl-inline-cache-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cacheFile = join(dir, 'payload-cache.json');
+  const compile = () => prepareRuntimePayload({ rootDir: ROOT, cacheFile });
+  const trusted = compile();
+  const { fingerprint, version } = JSON.parse(readFileSync(cacheFile, 'utf8'));
+  for (const scriptSha256 of [undefined, 'bad', '0'.repeat(64)]) {
+    writeFileSync(cacheFile, JSON.stringify({ fingerprint, version, script: 'untrusted', scriptSha256 }));
+    const rebuilt = compile();
+    assert.equal(rebuilt.fromCache, false);
+    assert.equal(rebuilt.script, trusted.script);
+    assert.equal(compile().fromCache, true);
+  }
+});
+
+function createDevPage() {
+  const page = createMockAntigravityPage();
+  page.evaluate('location = new URL("http://localhost:3000/")');
+  const { body } = page.document;
+  body.className = '';
+  body.textContent = '';
+  const button = page.document.createElement('button');
+  button.appendChild(page.document.createTextNode('Settings'));
+  body.appendChild(button);
+  return page;
+}
+
+function assertUntouched(page) {
+  assert.equal(page.elements.head.children.length, 0);
+  assert.equal(page.document.getElementById('dxl-antigravity-theme'), null);
+  assert.equal(page.elements.docEl.attributes.size, 0);
+  assert.equal(page.elements.body.textContent, 'Settings');
+  assert.equal(page.observers.length, 0);
+  assert.equal(Object.keys(page.window).some((key) => key.startsWith('__dxl')), false);
+}
+
+test('localhost 开发页跳过上色、完整注入和卸载，零 DOM 写入，旧主题痕迹仍可清理', (t) => {
+  const page = createDevPage();
+  const remove = t.mock.method(page.elements.docEl, 'removeAttribute');
+  for (const script of [buildFastPaintScript('body {}'), buildInjectScript('body {}', { i18nDict: { Settings: '设置' } })]) {
+    assert.deepEqual({ ...page.evaluate(script) }, { injected: false, skipped: 'non-antigravity-host' });
+    assertUntouched(page);
+  }
+  assert.deepEqual({ ...page.evaluate(REMOVE_EXPRESSION) }, { removed: false, skipped: 'non-antigravity-host' });
+  assert.equal(remove.mock.callCount(), 0);
+  assertUntouched(page);
+  page.elements.body.setAttribute('data-dxl-stage', 'conversation');
+  assert.equal(page.evaluate(REMOVE_EXPRESSION).removedStage, 1);
+  assert.equal(page.elements.body.hasAttribute('data-dxl-stage'), false);
+  page.elements.docEl.setAttribute('data-dxl-theme', 'old');
+  assert.equal(page.evaluate(REMOVE_EXPRESSION).removed, true);
+  assertUntouched(page);
+});
+
+test('候选地址上的协议、宿主全局标识、主题类和结构特征均可独立放行', () => {
+  const script = buildInjectScript('body {}', { i18n: false, snow: false });
+  for (const marker of [
+    'vscode-file:', 'electronNative', 'electronUpdater', 'agyComputerPreview',
+    'theme-standalone', 'theme-light', 'theme-dark', 'app-logo-menu-trigger',
+    'app-icon-new-conversation-button', 'sidebar-navigation-items', 'data-main-content-body', 'bg-sidebar',
+  ]) {
+    const page = createDevPage();
+    const { body } = page.elements;
+    const child = body.firstElementChild;
+    if (marker === 'vscode-file:') page.evaluate('location = new URL("vscode-file://vscode-app/workbench.html")');
+    else if (marker.startsWith('theme-')) body.className = marker;
+    else if (marker === 'bg-sidebar') child.className = marker;
+    else if (marker === 'data-main-content-body') child.setAttribute(marker, '');
+    else if (marker.includes('-')) child.setAttribute('data-testid', marker);
+    else page.window[marker] = {};
+    assert.equal(page.evaluate(script).injected, true, marker);
+    page.evaluate(REMOVE_EXPRESSION);
+  }
+});
+
+test('document-start 未确认宿主时等待 DOM 就绪，复核后只初始化合法宿主', async () => {
+  const fast = buildFastPaintScript('body {}');
+  const full = buildInjectScript('body {}', { i18nDict: { Settings: '设置' } });
+  for (const host of [false, true]) {
+    const page = createDevPage();
+    const { document, elements: { body, docEl } } = page;
+    body.remove();
+    document.body = null;
+    document.readyState = 'loading';
+    const ready = new EventTarget();
+    document.addEventListener = ready.addEventListener.bind(ready);
+    const first = page.evaluate(fast);
+    const second = page.evaluate(full);
+    assertUntouched(page);
+    if (host) body.classList.add('theme-light');
+    document.body = docEl.appendChild(body);
+    document.readyState = 'interactive';
+    ready.dispatchEvent(new Event('DOMContentLoaded'));
+    if (host) {
+      assert.equal((await first).fastPainted, true);
+      assert.equal((await second).injected, true);
+      assert.equal(body.textContent, '设置');
+      assert.ok(document.getElementById('dxl-antigravity-theme'));
+      page.evaluate(REMOVE_EXPRESSION);
+    } else {
+      assert.equal((await first).skipped, 'non-antigravity-host');
+      assert.equal((await second).skipped, 'non-antigravity-host');
+      assertUntouched(page);
+    }
+  }
+});
+
+test('localhost 开发页不预注册、不挂载，单次注入与卸载分别统计跳过', async (t) => {
+  const page = createDevPage();
+  const server = await startMockCdpServer({ onEvaluate: (_, js) => page.evaluate(js) });
+  t.after(() => server.close());
+  const state = server.addPage({ id: 'dev', url: 'http://localhost:3000/' });
+  const options = {
+    port: server.port, pidFile: join(tmpdir(), 'dxl-dev-' + process.pid + '.pid'),
+    watchCoreAssets: false, logger: { log() {}, warn() {} },
+  };
+  const injected = await injectOnce(options);
+  assert.equal(injected.injectedCount, 0);
+  assert.equal(injected.skippedCount, 1);
+  assert.equal(injected.failures.length, 0);
+  const watcher = await startWatch(options);
+  try {
+    assert.equal(watcher.getAttachedCount(), 0);
+    assert.equal(await watcher.reinjectNow(), 0);
+  } finally {
+    await watcher.stop();
+  }
+  assert.equal(state.commands.some(({ method }) => method === 'Page.addScriptToEvaluateOnNewDocument'), false);
+  const removed = await removeOnce(options);
+  assert.equal(removed.removedCount, 0);
+  assert.equal(removed.skippedCount, 1);
+  assert.equal(removed.failures.length, 0);
+  assertUntouched(page);
+});
+
+test('完整注入被拒绝时，立即和延迟模式均不得发送或排队新文档脚本', async (t) => {
+  const send = t.mock.fn(async () => ({ identifier: 'unexpected' }));
+  const scheduleRegister = t.mock.fn((task) => task());
+  const evaluate = async () => ({ injected: false, skipped: 'foreign-url' });
+  for (const deferNewDocument of [false, true]) {
+    const result = await injectPageSession({ evaluate, send }, 'test', { deferNewDocument, scheduleRegister });
+    assert.equal(result.skipped, true);
+    assert.equal(result.scriptId, null);
+    assert.equal(result.registerPromise, null);
+  }
+  assert.equal(send.mock.callCount(), 0);
+  assert.equal(scheduleRegister.mock.callCount(), 0);
+});
+
+test('watch 外站导航与热更新跳过都撤销旧预注册并清理会话', async (t) => {
+  let changeTarget;
+  const on = CdpSession.prototype.on;
+  t.mock.method(CdpSession.prototype, 'on', function (event, handler) {
+    if (event === 'Target.targetInfoChanged') changeTarget = handler;
+    return on.call(this, event, handler);
+  });
+  let skipped = false;
+  const server = await startMockCdpServer({
+    onEvaluate: () => skipped ? { injected: false, skipped: 'non-antigravity-host' } : { injected: true },
+  });
+  t.after(() => server.close());
+  const external = server.addPage({ id: 'external' });
+  const dev = server.addPage({ id: 'dev' });
+  const watcher = await startWatch({
+    port: server.port, pidFile: join(tmpdir(), 'dxl-nav-' + process.pid + '.pid'),
+    watchCoreAssets: false, i18n: false, logger: { log() {}, warn() {} },
+  });
+  try {
+    assert.equal(watcher.getAttachedCount(), 2);
+    external.url = 'https://example.org/';
+    await changeTarget({ targetInfo: { targetId: external.id, type: 'page', url: external.url } });
+    assert.equal(watcher.getAttachedCount(), 1);
+    skipped = true;
+    assert.equal(await watcher.reinjectNow(), 0);
+    assert.equal(watcher.getAttachedCount(), 0);
+    for (const state of [external, dev]) {
+      assert.equal(state.docScripts.size, 0);
+      const registrations = state.commands.filter(({ method }) => method.startsWith('Page.'));
+      assert.deepEqual(registrations.map(({ method }) => method), [
+        'Page.addScriptToEvaluateOnNewDocument', 'Page.removeScriptToEvaluateOnNewDocument',
+      ]);
+    }
+  } finally {
+    await watcher.stop();
+  }
+});
+
 test('isAntigravityAppUrl 与页面端二次防护严格排除外部网页与 iframe，且单页失败不影响其他页面', async () => {
   // 1. URL 白名单判定
+  assert.equal(isAntigravityAppUrl('http://127.0.0.1:64921/c/123?project=abc'), true);
+  assert.equal(isAntigravityAppUrl('http://localhost:8080/'), true);
+  assert.equal(isAntigravityAppUrl('http://[::1]:8443/'), true);
+  assert.equal(isAntigravityAppUrl('http://127.0.0.1'), true);
   assert.equal(isAntigravityAppUrl('https://127.0.0.1:63587/c/123?project=abc'), true);
   assert.equal(isAntigravityAppUrl('https://localhost:8080/'), true);
   assert.equal(isAntigravityAppUrl('https://[::1]:8443/app'), true);
   assert.equal(isAntigravityAppUrl('vscode-file://vscode-app/workbench/workbench.html'), true);
 
   assert.equal(isAntigravityAppUrl('https://cet.neea.edu.cn/'), false);
-  assert.equal(isAntigravityAppUrl('http://127.0.0.1:8080/'), false);
+  assert.equal(isAntigravityAppUrl('http://example.com/'), false);
+  assert.equal(isAntigravityAppUrl('file://localhost/app'), false);
   assert.equal(isAntigravityAppUrl('about:blank'), false);
   assert.equal(isAntigravityAppUrl('devtools://devtools/bundled/inspector.html'), false);
   assert.equal(isAntigravityAppUrl('data:text/html,hello'), false);
@@ -723,6 +921,7 @@ test('isAntigravityAppUrl 与页面端二次防护严格排除外部网页与 if
   const foreignRes = foreignPage.evaluate(script);
   assert.equal(foreignRes.injected, false);
   assert.equal(foreignRes.skipped, 'foreign-url');
+  assert.equal(foreignPage.evaluate(REMOVE_EXPRESSION).skipped, 'foreign-url');
   assert.equal(foreignPage.document.getElementById('dxl-antigravity-theme'), null);
 
   const iframePage = createMockAntigravityPage({ light: true });
@@ -730,6 +929,7 @@ test('isAntigravityAppUrl 与页面端二次防护严格排除外部网页与 if
   const iframeRes = iframePage.evaluate(script);
   assert.equal(iframeRes.injected, false);
   assert.equal(iframeRes.skipped, 'subframe');
+  assert.equal(iframePage.evaluate(REMOVE_EXPRESSION).skipped, 'subframe');
   assert.equal(iframePage.document.getElementById('dxl-antigravity-theme'), null);
 
   // 3. 单页故障容错：其中一个 target WebSocket 连接失败时，其余页面仍能正常 injectOnce / removeOnce
@@ -744,6 +944,8 @@ test('isAntigravityAppUrl 与页面端二次防护严格排除外部网页与 if
   });
   try {
     server.addPage({ id: 'good-win', title: 'Antigravity Good' });
+    server.addPage({ id: 'dev-win', url: 'http://localhost:3000/' });
+    domMap.set('dev-win', createDevPage());
     server.setRawTargets([
       {
         id: 'dead-win',
@@ -759,6 +961,9 @@ test('isAntigravityAppUrl 与页面端二次防护严格排除外部网页与 if
 
     const injectRes = await injectOnce({ port: server.port, timeoutMs: 500, logger });
     assert.equal(injectRes.injectedCount, 1);
+    assert.equal(injectRes.skippedCount, 1);
+    assert.equal(injectRes.skipped[0].id, 'dev-win');
+    assert.equal(injectRes.failedCount, 1);
     assert.equal(injectRes.failures.length, 1);
     assert.equal(injectRes.failures[0].id, 'dead-win');
     assert.ok(domMap.get('good-win').document.getElementById('dxl-antigravity-theme'));
@@ -767,6 +972,9 @@ test('isAntigravityAppUrl 与页面端二次防护严格排除外部网页与 if
     const isolatedPidFile = join(tmpdir(), `dxl-test-${process.pid}-${Date.now()}.pid`);
     const removeRes = await removeOnce({ port: server.port, timeoutMs: 500, logger, pidFile: isolatedPidFile });
     assert.equal(removeRes.removedCount, 1);
+    assert.equal(removeRes.skippedCount, 1);
+    assert.equal(removeRes.skipped[0].id, 'dev-win');
+    assert.equal(removeRes.failedCount, 1);
     assert.equal(removeRes.failures.length, 1);
     assert.equal(domMap.get('good-win').document.getElementById('dxl-antigravity-theme'), null);
     assert.ok(warnings.length >= 2);
@@ -1179,7 +1387,7 @@ test('findConversationStage 排除 2.36.0 aux-pane-floating-composer-host 悬浮
 });
 
 test('低占用优化：双文件预编译缓存(<4KB元数据)、零 Page.enable 与流式输出跳过全量重扫', async () => {
-  // 1. 双文件预编译缓存 + 兼容旧单文件格式
+  // 1. 双文件预编译缓存与摘要校验
   const dir = mkdtempSync(join(tmpdir(), 'dxl-lean-cache-'));
   const tempRoot = join(dir, 'repo');
   const cacheFile = join(dir, 'payload-cache.json');
@@ -1393,7 +1601,6 @@ test('启动提速优化：startWatch 解耦首屏注入与新文档预注册、
 
 test('丝滑启动：两阶段骨架抢先上色、完整包无缝接管、预解码防陈旧回调与卸载零残留', async () => {
   const { buildFastCss } = await import('../src/assets.js');
-  const { buildFastPaintScript } = await import('../src/cdp.js');
   const { getPayloadCacheFastPath } = await import('../src/runner.js');
 
   // 1. 骨架脚本体量轻巧、无 Base64、先上色不占位 __dxlCleanup，被完整包接管且热重载不重播入场过渡
@@ -1441,7 +1648,7 @@ test('丝滑启动：两阶段骨架抢先上色、完整包无缝接管、预�
   assert.equal(page.document.documentElement.getAttribute('data-dxl-art-ready'), null);
   assert.equal(page.document.documentElement.getAttribute('data-dxl-art-fade'), null);
 
-  // 3. 热缓存落盘含独立 .fast.js 骨架文件且元数据仍 <4KB；骨架损坏仅降级单阶段，不破坏完整热缓存命中
+  // 3. 热缓存落盘含独立 .fast.js 骨架文件且元数据仍 <4KB；骨架损坏应重建
   const dir = mkdtempSync(join(tmpdir(), 'dxl-fast-stage-'));
   const cacheFile = join(dir, 'payload-cache.json');
   const fastCacheFile = getPayloadCacheFastPath(cacheFile);
@@ -1489,16 +1696,29 @@ test('丝滑启动：两阶段骨架抢先上色、完整包无缝接管、预�
       await watcher.stop();
     }
 
-    // 破坏骨架缓存文件不应导致完整缓存失效
     writeFileSync(fastCacheFile, 'corrupted-fast', 'utf8');
-    const degraded = prepareRuntimePayload({ rootDir: ROOT, i18n: false, cacheFile });
-    assert.equal(degraded.fromCache, true);
-    assert.equal(degraded.fastScript, '');
-    assert.equal(degraded.script, compiled.script);
+    const repaired = prepareRuntimePayload({ rootDir: ROOT, i18n: false, cacheFile });
+    assert.equal(repaired.fromCache, false);
+    assert.equal(repaired.fastScript, compiled.fastScript);
+    assert.equal(readFileSync(fastCacheFile, 'utf8'), compiled.fastScript);
   } finally {
     await server.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('进程身份只接受预期脚本入口，拒绝同名路径、前缀、代码参数和未标识的相对入口', () => {
+  const entry = join(tmpdir(), '主题 副本', 'bin', 'watch.js');
+  const match = (command) => isOurElectronNodeCommandLine(command, entry);
+  assert.ok(match(`node --max-old-space-size=24 "${entry}" --daemon`));
+  assert.ok(!match('node /other/bin/watch.js --daemon'));
+  assert.ok(!match(`node "${entry}".backup`));
+  assert.ok(!match(`node dev-server.js "${entry}"`));
+  assert.ok(!match(`node -e "require('fs')" "${entry}"`));
+  assert.ok(!match('node main.mjs --dxl-sidecar'));
+  const sidecar = join(tmpdir(), 'sidecars', 'theme', 'main.mjs');
+  assert.ok(isOurElectronNodeCommandLine('node main.mjs --dxl-sidecar', sidecar));
+  assert.ok(!isOurElectronNodeCommandLine('node --import=/sidecar_sdk/register_loader.js --max-semi-space-size=1 --max-old-space-size=24 main.mjs', sidecar));
 });
 
 test('审计回归：Electron Sidecar 命令行识别、PID 归属清理、stop 撤销预注册、WS 跨分片上限与本机回环校验', async () => {

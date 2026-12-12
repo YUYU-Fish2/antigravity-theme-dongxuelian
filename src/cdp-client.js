@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { MiniWebSocket, httpGetJson } from './net.js';
 
 /**
- * 判断页面 URL 是否属于 Antigravity 自身界面（而非内置浏览器打开的外部网站）。
- * - Antigravity 2.x 桌面端：`https://127.0.0.1:<端口>/...`（本机回环 HTTPS）
+ * 筛选 Antigravity 候选地址，回环地址仍需在页面内确认宿主身份。
+ * - Antigravity 2.x 桌面端：本机回环 HTTP 或 HTTPS，端口可省略。
  * - VS Code 系 Antigravity IDE：`vscode-file://vscode-app/...`
  * 该函数零外部依赖，会被 `.toString()` 序列化注入页面做二次防护。
  * @param {string} rawUrl
@@ -21,7 +21,7 @@ export function isAntigravityAppUrl(rawUrl) {
   if (parsed.protocol === 'vscode-file:') {
     return parsed.hostname === 'vscode-app';
   }
-  if (parsed.protocol !== 'https:') {
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     return false;
   }
   const host = parsed.hostname.toLowerCase();
@@ -187,7 +187,7 @@ export async function fetchBrowserWsUrl(port, { fetchImpl, timeoutMs = 2000 } = 
 }
 
 /**
- * 查询本地 CDP `/json/list`，仅保留可注入的前端页面目标。
+ * 查询本地 CDP `/json/list`，仅保留候选前端页面目标。
  * @param {number} port
  * @param {object} [options]
  * @param {typeof fetch} [options.fetchImpl]
@@ -213,7 +213,6 @@ export async function listPages(port, { fetchImpl, timeoutMs = 2000 } = {}) {
     } catch {
       return false;
     }
-    // 只保留 Antigravity 自身界面，排除内置浏览器中的外部网站、about:blank、devtools 等
     return isAntigravityAppUrl(item.url);
   });
 }

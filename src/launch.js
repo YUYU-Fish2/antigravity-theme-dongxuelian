@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import {
   existsSync,
@@ -90,11 +91,15 @@ function stripQuotes(token) {
   return token.replace(/^["']|["']$/g, '');
 }
 
-function isExecLineConfigured(line) {
-  const match = String(line || '').match(/^\s*Exec\s*=\s*(.+)$/);
-  if (!match) return false;
-  const { hasPort, hasAddress } = hasDebugFlags(match[1]);
-  return hasPort && hasAddress;
+function inspectDesktopEntry(text) {
+  const policies = String(text).split(/\r?\n/)
+    .filter((line) => /^\s*Exec\s*=/.test(line))
+    .map((line) => hasDebugFlags(line.replace(/^\s*Exec\s*=\s*/, '')));
+  return {
+    configured: policies.length > 0 && policies.every((policy) => policy.configured),
+    conflict: policies.some((policy) => policy.conflict),
+    fixedPort: policies.some((policy) => policy.fixedPort),
+  };
 }
 
 export function serializeAsciiJson(value) {
@@ -186,20 +191,33 @@ export function parseLnkBuffer(data) {
 }
 
 function hasDebugFlagsInList(argsList = []) {
-  const clean = argsList.map((item) => stripQuotes(String(item)));
+  let port;
+  let address;
+  let conflict = false;
+  for (const raw of argsList) {
+    const arg = String(raw).replace(/^(["'])(.*)\1$/, '$2');
+    if (arg === '--') break;
+    const match = arg.match(/^--remote-debugging-(port|address)(?:=(.*))?$/i);
+    if (!match) continue;
+    const value = (match[2] ?? '').replace(/^(["'])(.*)\1$/, '$2');
+    if (match[1].toLowerCase() === 'port') {
+      if (port !== undefined || !/^(0|[1-9]\d{0,4})$/.test(value) || Number(value) > 65535) conflict = true;
+      port = value;
+    } else {
+      if (address !== undefined || value !== '127.0.0.1') conflict = true;
+      address = value;
+    }
+  }
   return {
-    hasPort: clean.some((item) => item === '--remote-debugging-port' || item.startsWith('--remote-debugging-port=')),
-    hasAddress: clean.some(
-      (item) => item === '--remote-debugging-address' || item.startsWith('--remote-debugging-address='),
-    ),
+    hasPort: port !== undefined,
+    hasAddress: address !== undefined,
+    configured: !conflict && port === '0' && address === '127.0.0.1',
+    fixedPort: !conflict && Number(port) > 0,
+    conflict,
   };
 }
 
-/**
- * 判断启动参数字符串是否已包含回环调试端口与地址参数。
- * @param {string} [argsText]
- * @returns {{ hasPort: boolean, hasAddress: boolean }}
- */
+/** 只对分隔符前有效且唯一的随机端口和回环地址组合报告就绪。 */
 export function hasDebugFlags(argsText = '') {
   return hasDebugFlagsInList(tokenizeArgs(argsText));
 }
@@ -231,38 +249,33 @@ export function isAntigravityDesktopShortcut(shortcutPath, info) {
 /**
  * 在保留既有参数数组与 `--` 分隔符的前提下追加缺失的回环调试参数。
  * @param {readonly string[]} [argsList]
- * @returns {{ args: string[], added: string[] }}
+ * @returns {{ args: string[], added: string[], conflict: boolean, fixedPort: boolean }}
  */
 export function mergeDebugArgsArray(argsList = []) {
   const tokens = Array.from(argsList, (item) => String(item));
   const clean = tokens.map(stripQuotes);
-  const { hasPort, hasAddress } = hasDebugFlagsInList(tokens);
+  const { hasPort, hasAddress, conflict, fixedPort } = hasDebugFlagsInList(tokens);
   const added = [];
-  if (!hasPort) added.push(DEBUG_PORT_FLAG);
-  if (!hasAddress) added.push(DEBUG_ADDRESS_FLAG);
-  if (added.length === 0) {
-    return { args: tokens, added: [] };
-  }
+  if (!conflict && !hasPort) added.push(DEBUG_PORT_FLAG);
+  if (!conflict && !hasAddress) added.push(DEBUG_ADDRESS_FLAG);
+  if (!added.length) return { args: tokens, added, conflict, fixedPort };
   const ddIndex = clean.indexOf('--');
   const next =
     ddIndex >= 0
       ? [...tokens.slice(0, ddIndex), ...added, ...tokens.slice(ddIndex)]
       : [...tokens, ...added];
-  return { args: next, added };
+  return { args: next, added, conflict, fixedPort };
 }
 
 /**
  * 在保留既有参数与 `--` 分隔符的前提下追加缺失的回环调试参数。
  * @param {string} [argsText]
- * @returns {{ args: string, added: string[] }}
+ * @returns {{ args: string, added: string[], conflict: boolean, fixedPort: boolean }}
  */
 export function mergeDebugArguments(argsText = '') {
   const tokens = tokenizeArgs(argsText);
-  const { args: next, added } = mergeDebugArgsArray(tokens);
-  if (added.length === 0) {
-    return { args: argsText || '', added: [] };
-  }
-  return { args: next.join(' '), added };
+  const merged = mergeDebugArgsArray(tokens);
+  return { ...merged, args: merged.added.length ? merged.args.join(' ') : argsText };
 }
 
 /**
@@ -273,7 +286,9 @@ export function mergeDebugArguments(argsText = '') {
  */
 export function stripDebugArgsArray(argsList = [], removeFlags = DEBUG_ARGS) {
   const targetSet = new Set(removeFlags);
-  return Array.from(argsList, (item) => String(item)).filter((token) => !targetSet.has(stripQuotes(token)));
+  const args = Array.from(argsList, String);
+  const separator = args.findIndex((token) => stripQuotes(token) === '--');
+  return args.filter((token, i) => (separator >= 0 && i >= separator) || !targetSet.has(stripQuotes(token)));
 }
 
 /**
@@ -292,6 +307,7 @@ export function stripDebugArguments(argsText = '', removeFlags = DEBUG_ARGS) {
  * @returns {string}
  */
 export function mergeDesktopEntry(text) {
+  if (inspectDesktopEntry(text).conflict) return text;
   const lines = String(text || '').split(/\r?\n/);
   const out = [];
   let inEntry = false;
@@ -321,13 +337,10 @@ export function mergeDesktopEntry(text) {
     const execMatch = line.match(/^(\s*Exec\s*=\s*)(.+)$/);
     if (execMatch) {
       let rhs = execMatch[2].trimEnd();
-      const { hasPort, hasAddress } = hasDebugFlags(rhs);
-      const missing = [];
-      if (!hasPort) missing.push(DEBUG_PORT_FLAG);
-      if (!hasAddress) missing.push(DEBUG_ADDRESS_FLAG);
+      const { added: missing } = mergeDebugArguments(rhs);
       if (missing.length > 0) {
         const tokens = scanShellTokens(rhs);
-        const fieldToken = tokens.find((t) => !t.quoted && /^%[fFuUdDnNickvm]$/.test(t.raw));
+        const fieldToken = tokens.find((t) => t.raw === '--' || (!t.quoted && /^%[fFuUdDnNickvm]$/.test(t.raw)));
         const flags = missing.join(' ');
         if (fieldToken) {
           const before = rhs.slice(0, fieldToken.start).trimEnd();
@@ -426,21 +439,46 @@ function defaultExecPowerShell(updates) {
   });
 }
 
-function atomicWriteJson(filePath, value) {
+function atomicWriteFile(filePath, body) {
   mkdirSync(dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-  renameSync(tmp, filePath);
+  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  let written = false;
+  try {
+    writeFileSync(tmp, body, { flag: 'wx' });
+    written = true;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        renameSync(tmp, filePath);
+        return;
+      } catch (err) {
+        if (process.platform !== 'win32' || !['EPERM', 'EBUSY'].includes(err.code) || attempt >= 2) throw err;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1));
+      }
+    }
+  } catch (err) {
+    if (written || err.code !== 'EEXIST') {
+      try { unlinkSync(tmp); } catch {}
+    }
+    throw err;
+  }
 }
 
-function readJsonQuietly(filePath) {
-  if (!filePath || !existsSync(filePath)) return {};
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
+export function atomicWriteJson(filePath, value) {
+  atomicWriteFile(filePath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function readLaunchState(stateFile) {
+  if (!stateFile) throw new Error('缺少启动参数撤销记录路径');
+  const result = readStrictJsonObject(stateFile);
+  if (result.error === 'missing') return {};
+  if (!result.ok) throw new Error(`无法读取启动参数撤销记录：${result.error}`);
+  for (const key of ['windowsShortcuts', 'agySwitch']) {
+    const entries = result.value[key];
+    if (entries !== undefined && (!entries || typeof entries !== 'object' || Array.isArray(entries))) {
+      throw new Error(`启动参数撤销记录格式无效：${key}`);
+    }
   }
+  return result.value;
 }
 
 export function readStrictJsonObject(filePath) {
@@ -478,7 +516,7 @@ export function getAgySwitchConfigPath({ home = homedir(), env = process.env } =
  * 检查本机 `agy-switch` 配置中的 `antigravity_args` 是否已包含回环 CDP 调试参数。
  * 未检测到配置文件时返回 `detected: false, configured: true`，避免误报未安装用户。
  * @param {object} [options]
- * @returns {{ detected: boolean, configured: boolean, configPath: string, args: string[]|null, error?: string }}
+ * @returns {{ detected: boolean, configured: boolean, configPath: string, args: string[]|null, error?: string, conflict?: boolean, fixedPort?: boolean }}
  */
 export function inspectAgySwitchLaunch({ home = homedir(), env = process.env } = {}) {
   const configPath = getAgySwitchConfigPath({ home, env });
@@ -496,14 +534,16 @@ export function inspectAgySwitchLaunch({ home = homedir(), env = process.env } =
   if (rawArgs === null || rawArgs === undefined) {
     return { detected: true, configured: false, configPath, args: null };
   }
-  if (!Array.isArray(rawArgs)) {
+  if (!Array.isArray(rawArgs) || rawArgs.some((arg) => typeof arg !== 'string')) {
     return { detected: true, configured: false, configPath, args: null, error: 'unsupported_type' };
   }
-  const args = rawArgs.map(String);
-  const { hasPort, hasAddress } = hasDebugFlagsInList(args);
+  const args = rawArgs;
+  const { configured, conflict, fixedPort } = hasDebugFlagsInList(args);
   return {
     detected: true,
-    configured: hasPort && hasAddress,
+    configured,
+    conflict,
+    fixedPort,
     configPath,
     args,
   };
@@ -513,7 +553,7 @@ export function inspectAgySwitchLaunch({ home = homedir(), env = process.env } =
  * 自动为 `agy-switch` 配置文件补充 `antigravity_args` 回环调试参数并记录可逆追踪状态。
  * 遇到损坏 JSON、符号链接或非数组类型 `antigravity_args` 时拒绝写入，避免破坏原有配置。
  * @param {object} [options]
- * @returns {Promise<{ detected: boolean, configured: boolean, repaired: boolean, configPath: string, added?: string[] }>}
+ * @param {string} [options.stateFile] 需要写入时必须提供撤销记录路径。
  */
 export async function ensureAgySwitchLaunchConfig({
   home = homedir(),
@@ -536,48 +576,28 @@ export async function ensureAgySwitchLaunchConfig({
   const hasOwn = Object.prototype.hasOwnProperty.call(config, 'antigravity_args');
   const wasMissing = !hasOwn;
   const wasNull = hasOwn && config.antigravity_args === null;
-  if (hasOwn && config.antigravity_args !== null && config.antigravity_args !== undefined && !Array.isArray(config.antigravity_args)) {
+  const currentArgs = config.antigravity_args ?? [];
+  if (!Array.isArray(currentArgs) || currentArgs.some((arg) => typeof arg !== 'string')) {
     return { detected: true, configured: false, repaired: false, configPath };
   }
 
-  const currentArgs = Array.isArray(config.antigravity_args) ? config.antigravity_args.map(String) : [];
-  const merged = mergeDebugArgsArray(currentArgs);
-  if (merged.added.length === 0) {
-    return { detected: true, configured: true, repaired: false, configPath };
-  }
+  const { args, added, conflict, fixedPort } = mergeDebugArgsArray(currentArgs);
+  const result = { detected: true, configured: !conflict && !fixedPort, conflict, fixedPort, configPath };
+  if (!added.length) return { ...result, repaired: false };
 
-  config.antigravity_args = merged.args;
-  try {
-    atomicWriteJson(configPath, config);
-  } catch {
-    return { detected: true, configured: false, repaired: false, configPath };
-  }
-
-  if (stateFile) {
-    try {
-      const state = readJsonQuietly(stateFile);
-      const tracked =
-        state.agySwitch && typeof state.agySwitch === 'object' && !Array.isArray(state.agySwitch)
-          ? { ...state.agySwitch }
-          : {};
-      const prev = tracked[configPath] && typeof tracked[configPath] === 'object' ? tracked[configPath] : null;
-      const flags = Array.isArray(prev?.flags) ? prev.flags.filter((f) => DEBUG_ARGS.includes(f)) : [];
-      for (const flag of merged.added) {
-        if (!flags.includes(flag)) flags.push(flag);
-      }
-      tracked[configPath] = {
-        flags,
-        restoreNull: prev ? Boolean(prev.restoreNull) : wasNull,
-        restoreMissing: prev ? Boolean(prev.restoreMissing) : wasMissing,
-      };
-      state.agySwitch = tracked;
-      atomicWriteJson(stateFile, state);
-    } catch {
-      // 状态写入失败不影响主配置已生效
-    }
-  }
-
-  return { detected: true, configured: true, repaired: true, configPath, added: merged.added };
+  const state = readLaunchState(stateFile);
+  const tracked = (state.agySwitch ??= {});
+  const prev = tracked[configPath];
+  const flags = Array.isArray(prev?.flags) ? prev.flags.filter((f) => DEBUG_ARGS.includes(f)) : [];
+  tracked[configPath] = {
+    flags: [...new Set([...flags, ...added])],
+    restoreNull: prev ? Boolean(prev.restoreNull) : wasNull,
+    restoreMissing: prev ? Boolean(prev.restoreMissing) : wasMissing,
+  };
+  atomicWriteJson(stateFile, state);
+  config.antigravity_args = args;
+  atomicWriteJson(configPath, config);
+  return { ...result, repaired: true, added };
 }
 
 /**
@@ -589,7 +609,7 @@ export async function removeAgySwitchLaunchConfig({ stateFile } = {}) {
   if (!stateFile || !existsSync(stateFile)) {
     return { revertedCount: 0 };
   }
-  const state = readJsonQuietly(stateFile);
+  const state = readLaunchState(stateFile);
   if (!state.agySwitch || typeof state.agySwitch !== 'object' || Array.isArray(state.agySwitch)) {
     return { revertedCount: 0 };
   }
@@ -642,18 +662,25 @@ export async function removeAgySwitchLaunchConfig({ stateFile } = {}) {
 function scanWindowsDesktopShortcuts({ home, env }) {
   const entrypoints = [];
   const updates = [];
+  let conflict = false;
+  let fixedPort = false;
   for (const path of iterLnkFiles(getWindowsShortcutRoots({ home, env }))) {
     try {
       const info = parseLnkBuffer(readFileSync(path));
       if (!isAntigravityDesktopShortcut(path, info)) continue;
       entrypoints.push(path);
-      const { args, added } = mergeDebugArguments(info.args || '');
-      if (added.length) updates.push({ path, args, added });
+      const merged = mergeDebugArguments(info.args || '');
+      conflict ||= merged.conflict;
+      fixedPort ||= merged.fixedPort;
+      if (merged.added.length) updates.push({ path, ...merged });
     } catch {
       // 忽略无权限或损坏的快捷方式
     }
   }
-  return { configured: entrypoints.length > 0 && updates.length === 0, supported: true, entrypoints, updates };
+  return {
+    configured: entrypoints.length > 0 && !conflict && !fixedPort && updates.length === 0,
+    supported: true, entrypoints, updates, conflict, fixedPort,
+  };
 }
 
 function inspectNativeDesktopLaunch({
@@ -672,9 +699,7 @@ function inspectNativeDesktopLaunch({
     }
     try {
       const content = readFileSync(userFile, 'utf8');
-      const execLines = content.split(/\r?\n/).filter((line) => /^\s*Exec\s*=/.test(line));
-      const configured = execLines.length > 0 && execLines.every(isExecLineConfigured);
-      return { configured, supported: true, entrypoints: [userFile] };
+      return { ...inspectDesktopEntry(content), supported: true, entrypoints: [userFile] };
     } catch {
       return { configured: false, supported: true, entrypoints: [] };
     }
@@ -686,7 +711,6 @@ function inspectNativeDesktopLaunch({
 /**
  * 检查用户桌面快捷方式、`.desktop` 入口以及本机 `agy-switch` 配置是否均已配置回环 CDP 调试参数。
  * @param {object} [options]
- * @returns {{ configured: boolean, supported: boolean, entrypoints: string[], agySwitch: ReturnType<typeof inspectAgySwitchLaunch> }}
  */
 export function inspectDesktopLaunch({
   platform = process.platform,
@@ -695,9 +719,17 @@ export function inspectDesktopLaunch({
 } = {}) {
   const nativeStatus = inspectNativeDesktopLaunch({ platform, home, env });
   const agySwitch = inspectAgySwitchLaunch({ home, env });
-  const agySwitchReady = !agySwitch.detected || agySwitch.configured;
+  return launchStatus(nativeStatus, agySwitch);
+}
+
+function launchStatus(nativeStatus, agySwitch) {
   return {
-    configured: nativeStatus.supported ? nativeStatus.configured && agySwitchReady : false,
+    configured: nativeStatus.supported && nativeStatus.configured && agySwitch.configured,
+    nativeConfigured: nativeStatus.configured,
+    conflict: Boolean(nativeStatus.conflict || agySwitch.conflict),
+    fixedPort: Boolean(nativeStatus.fixedPort || agySwitch.fixedPort),
+    nativeConflict: Boolean(nativeStatus.conflict),
+    nativeFixedPort: Boolean(nativeStatus.fixedPort),
     supported: nativeStatus.supported,
     entrypoints: nativeStatus.entrypoints,
     agySwitch,
@@ -707,7 +739,9 @@ export function inspectDesktopLaunch({
 /**
  * 自动修复当前用户拥有的 Antigravity 桌面入口与 `agy-switch` 配置参数，确保跨客户端更新与自动切号自愈。
  * @param {object} [options]
- * @returns {Promise<{ configured: boolean, repaired: boolean, supported: boolean, entrypoints: string[], agySwitch: Awaited<ReturnType<typeof ensureAgySwitchLaunchConfig>> }>}
+ * @param {string} [options.stateFile] 需要写入时必须提供撤销记录路径。
+ * @param {boolean} [options.patchLaunch=true] 是否允许改写启动入口。
+ * @param {boolean} [options.patchAgySwitch=true] 是否允许改写 agy-switch。
  */
 export async function ensureDesktopLaunchConfig({
   platform = process.platform,
@@ -716,114 +750,60 @@ export async function ensureDesktopLaunchConfig({
   stateFile,
   execPowerShell = defaultExecPowerShell,
   systemDirs,
+  patchLaunch = true,
+  patchAgySwitch = true,
 } = {}) {
-  const nativeStatus = inspectNativeDesktopLaunch({ platform, home, env });
-  let desktopConfigured = nativeStatus.configured;
-  let desktopRepaired = false;
-  let entrypoints = nativeStatus.entrypoints;
+  const native = inspectNativeDesktopLaunch({ platform, home, env });
+  // 在等待 PowerShell 之前完成同步配置写入，避免异步返回后沿用过期的启用判定。
+  const agySwitch = patchLaunch && patchAgySwitch
+    ? await ensureAgySwitchLaunchConfig({ home, env, stateFile })
+    : { ...inspectAgySwitchLaunch({ home, env }), repaired: false };
+  let repaired = false;
+  if (patchLaunch && platform === 'win32' && native.updates.length) {
+    const state = readLaunchState(stateFile);
+    const tracked = (state.windowsShortcuts ??= {});
+    for (const { path, added } of native.updates) {
+      const existing = Array.isArray(tracked[path]) ? tracked[path].filter((f) => DEBUG_ARGS.includes(f)) : [];
+      tracked[path] = [...new Set([...existing, ...added])];
+    }
+    // PowerShell 可能只完成部分更新，先保存整批撤销信息。
+    atomicWriteJson(stateFile, state);
+    await execPowerShell(native.updates.map(({ path, args }) => ({ path, args })));
+    native.configured = !native.conflict && !native.fixedPort;
+    repaired = true;
+  }
 
-  if (!nativeStatus.configured) {
-    if (platform === 'win32') {
-      const { updates } = nativeStatus;
-      if (updates.length > 0) {
+  if (patchLaunch && platform === 'linux' && !native.configured && !native.conflict) {
+    const { userFile, sysCandidates } = getLinuxDesktopPaths({ home, env, systemDirs });
+    if (!isSymlinkQuietly(userFile) && !isSymlinkQuietly(dirname(userFile))) {
+      const userExists = existsSync(userFile);
+      let source;
+      for (const candidate of userExists ? [userFile] : sysCandidates) {
+        if (isSymlinkQuietly(candidate) || !existsSync(candidate)) continue;
         try {
-          await execPowerShell(updates.map(({ path, args }) => ({ path, args })));
-          if (stateFile) {
-            const state = readJsonQuietly(stateFile);
-            const tracked =
-              state.windowsShortcuts && typeof state.windowsShortcuts === 'object'
-                ? { ...state.windowsShortcuts }
-                : {};
-            for (const item of updates) {
-              const existing = Array.isArray(tracked[item.path])
-                ? tracked[item.path].filter((f) => DEBUG_ARGS.includes(f))
-                : [];
-              for (const flag of item.added) {
-                if (!existing.includes(flag)) existing.push(flag);
-              }
-              tracked[item.path] = existing;
-            }
-            state.windowsShortcuts = tracked;
-            atomicWriteJson(stateFile, state);
-          }
-          desktopConfigured = true;
-          desktopRepaired = true;
+          source = readFileSync(candidate, 'utf8');
+          break;
         } catch {
-          desktopConfigured = false;
+          // 尝试下一个系统模板
         }
       }
-    } else if (platform === 'linux') {
-      const { userFile, sysCandidates } = getLinuxDesktopPaths({ home, env, systemDirs });
-      if (isSymlinkQuietly(userFile) || isSymlinkQuietly(dirname(userFile))) {
-        desktopConfigured = false;
-        entrypoints = [];
-      } else {
-        let source = null;
-        let unmanagedExisting = false;
-        if (existsSync(userFile)) {
-          try {
-            const existing = readFileSync(userFile, 'utf8');
-            if (!existing.includes(DESKTOP_MANAGED_MARKER)) {
-              const execLines = existing.split(/\r?\n/).filter((line) => /^\s*Exec\s*=/.test(line));
-              desktopConfigured = execLines.length > 0 && execLines.every(isExecLineConfigured);
-              entrypoints = [userFile];
-              unmanagedExisting = true;
-            } else {
-              source = existing;
-            }
-          } catch {
-            desktopConfigured = false;
-            entrypoints = [];
-            unmanagedExisting = true;
-          }
-        } else {
-          for (const candidate of sysCandidates) {
-            if (isSymlinkQuietly(candidate) || !existsSync(candidate)) continue;
-            try {
-              source = readFileSync(candidate, 'utf8');
-              break;
-            } catch {
-              // 尝试下一个系统模板
-            }
-          }
-        }
-        if (!unmanagedExisting && source !== null) {
-          const updated = mergeDesktopEntry(source);
-          try {
-            mkdirSync(dirname(userFile), { recursive: true });
-            const tmp = `${userFile}.${process.pid}.tmp`;
-            writeFileSync(tmp, updated, { encoding: 'utf8', mode: 0o644 });
-            renameSync(tmp, userFile);
-            if (stateFile) {
-              const state = readJsonQuietly(stateFile);
-              state.linuxDesktopFile = userFile;
-              atomicWriteJson(stateFile, state);
-            }
-            desktopConfigured = true;
-            desktopRepaired = true;
-            entrypoints = [userFile];
-          } catch {
-            desktopConfigured = false;
-            entrypoints = [];
-          }
-        } else if (!unmanagedExisting) {
-          desktopConfigured = false;
-          entrypoints = [];
+      if (source && (!userExists || source.includes(DESKTOP_MANAGED_MARKER))) {
+        const updated = mergeDesktopEntry(source);
+        const policy = inspectDesktopEntry(updated);
+        Object.assign(native, policy);
+        if (!policy.conflict && (policy.configured || policy.fixedPort) && updated !== source) {
+          const state = readLaunchState(stateFile);
+          state.linuxDesktopFile = userFile;
+          atomicWriteJson(stateFile, state);
+          atomicWriteFile(userFile, updated);
+          native.entrypoints = [userFile];
+          repaired = true;
         }
       }
     }
   }
 
-  const agySwitch = await ensureAgySwitchLaunchConfig({ home, env, stateFile });
-  const agySwitchReady = !agySwitch.detected || agySwitch.configured;
-  return {
-    configured: nativeStatus.supported ? desktopConfigured && agySwitchReady : false,
-    nativeConfigured: desktopConfigured,
-    repaired: desktopRepaired || agySwitch.repaired,
-    supported: nativeStatus.supported,
-    entrypoints,
-    agySwitch,
-  };
+  return { ...launchStatus(native, agySwitch), repaired: repaired || agySwitch.repaired };
 }
 
 /**
@@ -841,7 +821,7 @@ export async function removeDesktopLaunchConfig({
   if (!stateFile || !existsSync(stateFile)) {
     return { revertedCount: 0, revertedAgySwitch: 0 };
   }
-  const state = readJsonQuietly(stateFile);
+  const state = readLaunchState(stateFile);
   let desktopReverted = 0;
 
   if (platform === 'win32' && state.windowsShortcuts && typeof state.windowsShortcuts === 'object') {

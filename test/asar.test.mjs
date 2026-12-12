@@ -140,7 +140,7 @@ test('patchMainJsSource 与 unpatchMainJsSource 对多行 whenReady 锚点幂等
   assert.equal(unpatchMainJsSource(once), original);
 });
 
-test('patchAppAsar 与 unpatchAppAsar 完整闭环并验证钩子安全隔离外部页与 webview', async () => {
+test('patchAppAsar 与 unpatchAppAsar 完整闭环并验证钩子隔离外部页、webview 和 browserView', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dxl-asar-test-'));
   const asarPath = join(dir, 'app.asar');
   const mainJsSource = [
@@ -250,14 +250,18 @@ test('patchAppAsar 与 unpatchAppAsar 完整闭环并验证钩子安全隔离外
     existingUi.emit('dom-ready');
 
     const foreignWebview = createMockContents('webview', 'https://127.0.0.1:53385/c/spoof');
+    const browserView = createMockContents('browserView', 'http://localhost:3000/');
     const foreignTab = createMockContents('window', 'https://example.com/');
     const newUi = createMockContents('window', 'vscode-file://vscode-app/workbench.html');
-    for (const wc of [foreignWebview, foreignTab, newUi]) {
+    const legacyUi = createMockContents('legacy', 'https://localhost:53385/');
+    delete legacyUi.getType;
+    for (const wc of [foreignWebview, browserView, foreignTab, newUi, legacyUi]) {
       appListeners['web-contents-created']({}, wc);
       wc.emit('dom-ready');
     }
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(executed.length, 2, '仅应注入 Antigravity 自身窗体，不得注入 webview 或外部 URL');
+    assert.deepEqual(executed.map(({ type }) => type), ['window', 'window', 'legacy'],
+      '不得注入 webview、browserView 或外部 URL，缺少 getType 时仍兼容旧窗口');
     assert.equal(executed[0].url, 'https://127.0.0.1:53385/c/existing');
     assert.equal(executed[1].url, 'vscode-file://vscode-app/workbench.html');
 

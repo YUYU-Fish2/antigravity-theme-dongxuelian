@@ -1,33 +1,36 @@
 import {
-  cpSync,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { getAppAsarStatus } from './asar.js';
 import { getPortFilePath } from './cdp.js';
 import {
+  atomicWriteJson,
   ensureDesktopLaunchConfig,
   inspectDesktopLaunch,
   readStrictJsonObject,
   removeDesktopLaunchConfig,
 } from './launch.js';
+import { computePayloadFingerprint, ensurePrivateDir, restrictPrivateFile } from './watch.js';
 import {
+  cleanupExitedPidFile,
+  getPayloadCacheFastPath,
   getPayloadCacheScriptPath,
   isProcessAlive,
   prepareRuntimePayload,
   readLiveWatcherPid,
-  readPackageVersion,
   removeOnce,
   resolveRootPath,
   tryStopWatcherByPidFile,
   unlinkQuietly,
+  writePayloadCache,
 } from './runner.js';
 
 export const PLUGIN_ID = 'antigravity-theme-dongxuelian';
@@ -63,13 +66,6 @@ function readJsonObject(filePath) {
   } catch {
     return {};
   }
-}
-
-function atomicWriteJson(filePath, data) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  renameSync(tmpPath, filePath);
 }
 
 function readHostConfig(filePath) {
@@ -283,10 +279,17 @@ export function buildPluginPanelHtml() {
       const s = data.status || {};
       badgeEl.dataset.state = s.state || 'waiting';
       badgeEl.textContent = s.state === 'active' ? ('运行中 · 已挂载 ' + (s.attachedCount || 0) + ' 个窗口') : (s.state === 'disabled' ? '已停用' : '等待窗口或调试端口');
-      const launchText = s.launchConfigured ? '快捷方式参数正常' : '快捷方式未配置（点击自检可修复）';
-      const agySwitchText = s.agySwitchDetected
-        ? (' ｜ ' + (s.agySwitchConfigured ? 'agy-switch 已适配' : 'agy-switch 未配置（点击自检可修复）'))
-        : '';
+      const launchText = s.launchConflict ? '快捷方式调试参数冲突，已跳过'
+        : s.launchFixedPort ? '快捷方式使用自定义固定端口'
+        : s.launchConfigured ? '快捷方式参数正常' : '快捷方式未配置';
+      const agySwitchText = !s.agySwitchDetected ? ''
+        : s.agySwitchConflict ? ' ｜ agy-switch 调试参数冲突，已跳过'
+        : s.agySwitchFixedPort ? ' ｜ agy-switch 使用自定义固定端口'
+        : s.agySwitchConfigured ? ' ｜ agy-switch 已适配' : ' ｜ agy-switch 未配置';
+      if (s.state === 'unknown') badgeEl.textContent = '无法确认启用状态';
+      for (const control of document.querySelectorAll('button, input')) {
+        control.disabled = s.state === 'disabled' || s.state === 'unknown';
+      }
       summaryEl.textContent = (s.message || '') + (s.message ? ' ｜ ' : '') + launchText + agySwitchText;
       for (const k of opts) {
         const el = document.getElementById('opt-' + k);
@@ -331,12 +334,12 @@ export function buildPluginPanelHtml() {
  * 由 Antigravity 宿主自动拉起与退出，内置快捷方式自愈、事件驱动注入与轻量 Web 控制面板。
  */
 export function buildSidecarEntrySource() {
-  return `import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
+  return `import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import * as nodeModule from 'node:module';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PLUGIN_ID = '${PLUGIN_ID}';
@@ -361,18 +364,24 @@ const AGY_SWITCH_CONFIG_FILE = envDataDir
   : join(HOME, '.antigravity_tools', 'gui_config.json');
 
 const COMPILE_CACHE_DIR = join(DATA_DIR, '${PLUGIN_ID}-compile-cache');
+for (const dir of [DATA_DIR, COMPILE_CACHE_DIR]) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!lstatSync(dir).isDirectory()) throw new Error('运行目录不得为符号链接：' + dir);
+  if (process.platform !== 'win32') chmodSync(dir, 0o700);
+}
 try { nodeModule.enableCompileCache?.(COMPILE_CACHE_DIR); } catch {}
 
-const [{ getPortFilePath }, { createDaemonLogger, startWatch, unlinkPidFileIfOwned }] = await Promise.all([
+const [{ getPortFilePath }, { createDaemonLogger, startWatch, unlinkPidFileIfOwned, restrictPrivateFile }, launch] = await Promise.all([
   import('../../src/cdp-client.js'),
   import('../../src/watch.js'),
+  import('../../src/launch.js'),
 ]);
+const { atomicWriteJson, readStrictJsonObject, ensureDesktopLaunchConfig, ensureAgySwitchLaunchConfig } = launch;
 
-let launchModPromise = null;
-const loadLaunch = () => (launchModPromise ??= import('../../src/launch.js'));
-
-mkdirSync(DATA_DIR, { recursive: true });
-try { writeFileSync(SIDECAR_PID_FILE, \`\${process.pid}\\n\`, 'utf8'); } catch {}
+try {
+  restrictPrivateFile(SIDECAR_PID_FILE);
+  writeFileSync(SIDECAR_PID_FILE, \`\${process.pid}\\n\`, { mode: 0o600 });
+} catch {}
 process.on('exit', () => {
   try { unlinkPidFileIfOwned(SIDECAR_PID_FILE); } catch {}
 });
@@ -381,50 +390,22 @@ try { process.chdir(DATA_DIR); } catch {}
 
 const logger = createDaemonLogger(LOG_FILE);
 
-function readJson(filePath, fallback = {}) {
-  if (!existsSync(filePath)) return fallback;
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8').replace(/^\\uFEFF/, ''));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function atomicJson(filePath, value) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const body = \`\${JSON.stringify(value, null, 2)}\\n\`;
-  const tmp = \`\${filePath}.\${process.pid}.tmp\`;
-  writeFileSync(tmp, body, 'utf8');
-  try {
-    renameSync(tmp, filePath);
-  } catch (err) {
-    try { unlinkSync(tmp); } catch {}
-    // Windows 下并发读取可能触发 renameSync EPERM/EBUSY，退回直接覆写确保状态落盘
-    if (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES') {
-      writeFileSync(filePath, body, 'utf8');
-      return;
-    }
-    throw err;
-  }
-}
-
 function readPluginEnabled() {
-  if (!existsSync(join(PLUGIN_ROOT, 'plugin.json'))) return false;
-  if (!existsSync(CONFIG_FILE)) return true;
-  const cfg = readJson(CONFIG_FILE, {});
-  if (cfg.plugins && typeof cfg.plugins === 'object') {
-    if (!Object.prototype.hasOwnProperty.call(cfg.plugins, PLUGIN_ID)) {
-      return false;
-    }
-    return cfg.plugins[PLUGIN_ID]?.enabled !== false;
-  }
-  return true;
+  if (!existsSync(join(PLUGIN_ROOT, 'plugin.json'))) return 'disabled';
+  const result = readStrictJsonObject(CONFIG_FILE);
+  if (!result.ok) return 'unknown';
+  const plugins = result.value.plugins;
+  if (!plugins || typeof plugins !== 'object' || Array.isArray(plugins)) return 'unknown';
+  if (!Object.hasOwn(plugins, PLUGIN_ID)) return 'disabled';
+  const enabled = plugins[PLUGIN_ID]?.enabled;
+  return enabled === true ? 'enabled' : enabled === false ? 'disabled' : 'unknown';
 }
 
 function readSettings() {
-  const s = readJson(SETTINGS_FILE, {});
+  const s = readStrictJsonObject(SETTINGS_FILE).value ?? { patchLaunch: false };
   return {
+    patchLaunch: s.patchLaunch !== false,
+    patchAgySwitch: s.patchLaunch !== false && s.patchAgySwitch !== false,
     avatar: s.avatar !== false,
     shift: s.shift !== false,
     i18n: s.i18n !== false,
@@ -436,8 +417,15 @@ function readSettings() {
 }
 
 function resolveActiveRoot(settings) {
-  if (settings.repoRoot && existsSync(join(settings.repoRoot, 'src', 'theme.css'))) {
-    return settings.repoRoot;
+  const root = settings.repoRoot;
+  if (process.env.DXL_DEV_LIVE_REPO === '1' && root && isAbsolute(root)) {
+    try {
+      if (lstatSync(root).isDirectory() && lstatSync(join(root, 'src')).isDirectory() &&
+          lstatSync(join(root, 'src', 'theme.css')).isFile() &&
+          lstatSync(join(root, 'package.json')).isFile()) return root;
+    } catch {
+      // 开发目录已移动或不可访问时仍可使用部署副本。
+    }
   }
   return PLUGIN_ROOT;
 }
@@ -446,46 +434,58 @@ let currentState = {
   state: 'waiting',
   attachedCount: 0,
   launchConfigured: false,
+  launchConflict: false,
+  launchFixedPort: false,
+  agySwitchConflict: false,
+  agySwitchFixedPort: false,
   agySwitchDetected: false,
   agySwitchConfigured: true,
   message: '正在初始化',
   checkedAt: new Date().toISOString(),
 };
 
-const statusFields = ['state', 'attachedCount', 'launchConfigured', 'agySwitchDetected', 'agySwitchConfigured', 'message', 'webPort'];
+const statusFields = [...Object.keys(currentState), 'webPort'];
 let statusWritten = false;
 function writeStatus(patch) {
   const next = { ...currentState, ...patch };
   if (statusWritten && statusFields.every((key) => next[key] === currentState[key])) return;
   currentState = { ...next, checkedAt: new Date().toISOString() };
   try {
-    atomicJson(STATUS_FILE, currentState);
+    atomicWriteJson(STATUS_FILE, currentState);
+    restrictPrivateFile(STATUS_FILE);
     statusWritten = true;
-  } catch {
+  } catch (err) {
+    logger.warn('[冬雪莲] 无法原子保存运行状态：' + err.message);
     statusWritten = false;
   }
 }
 
-let nativeLaunchSupported = false;
-let nativeLaunchConfigured = false;
 let lastRepairAt = 0;
 let lastRepairResult = null;
 let repairInFlight = null;
 const agySwitchRepairedMessage = '[冬雪莲] 已自动为 agy-switch 补全 Antigravity 调试启动参数（自动切号重启将保留主题）。';
+function logRepairError(err) {
+  logger.warn('[冬雪莲] 启动参数修复失败：' + err.message);
+}
+
 async function repairShortcuts(force = false) {
+  if (stopping || readPluginEnabled() !== 'enabled') return null;
   if (repairInFlight) return repairInFlight;
   if (!force && lastRepairResult && Date.now() - lastRepairAt < 60000) return lastRepairResult;
-  repairInFlight = loadLaunch()
-    .then(({ ensureDesktopLaunchConfig }) => ensureDesktopLaunchConfig({ home: HOME, stateFile: LAUNCH_STATE_FILE }))
+  const { patchLaunch, patchAgySwitch } = readSettings();
+  repairInFlight = ensureDesktopLaunchConfig({ home: HOME, stateFile: LAUNCH_STATE_FILE, patchLaunch, patchAgySwitch })
     .then((res) => {
+      restrictPrivateFile(LAUNCH_STATE_FILE);
       lastRepairResult = res;
       lastRepairAt = Date.now();
-      nativeLaunchSupported = Boolean(res.supported);
-      nativeLaunchConfigured = Boolean(res.nativeConfigured ?? res.configured);
       writeStatus({
-        launchConfigured: Boolean(res.configured),
-        agySwitchDetected: Boolean(res.agySwitch?.detected),
-        agySwitchConfigured: res.agySwitch?.configured !== false,
+        launchConfigured: res.nativeConfigured,
+        launchConflict: res.nativeConflict,
+        launchFixedPort: res.nativeFixedPort,
+        agySwitchDetected: res.agySwitch.detected,
+        agySwitchConfigured: res.agySwitch.configured,
+        agySwitchConflict: Boolean(res.agySwitch.conflict),
+        agySwitchFixedPort: Boolean(res.agySwitch.fixedPort),
       });
       if (res.agySwitch?.repaired) {
         logger.log(agySwitchRepairedMessage);
@@ -508,12 +508,13 @@ let stopping = false;
 
 async function syncController() {
   if (stopping) return;
-  const enabled = readPluginEnabled();
+  const activation = readPluginEnabled();
+  const enabled = activation === 'enabled';
   const settings = readSettings();
   const rootDir = resolveActiveRoot(settings);
   const overridePath =
     settings.i18nOverride && existsSync(settings.i18nOverride) ? settings.i18nOverride : undefined;
-  const nextKey = JSON.stringify({ enabled, rootDir, ...settings, i18nOverride: overridePath });
+  const nextKey = JSON.stringify({ activation, rootDir, ...settings, i18nOverride: overridePath });
   if (nextKey === lastKey && ((enabled && watcher) || (!enabled && !watcher))) {
     return;
   }
@@ -525,6 +526,11 @@ async function syncController() {
   }
 
   if (!enabled) {
+    lastRepairResult = null;
+    if (activation === 'unknown') {
+      writeStatus({ state: 'unknown', attachedCount: 0, message: '宿主配置不可用，已暂停注入和修复' });
+      return;
+    }
     const { removeOnce } = await import('../../src/runner.js');
     await removeOnce({
       rootDir,
@@ -538,6 +544,7 @@ async function syncController() {
     return;
   }
 
+  if (stopping || readPluginEnabled() !== 'enabled') return;
   watcher = await startWatch({
     rootDir,
     port: settings.port,
@@ -562,15 +569,15 @@ async function syncController() {
       writeStatus({
         state: 'waiting',
         attachedCount: 0,
-        message: err?.message || '等待 Antigravity CDP 就绪',
+        message: '等待 Antigravity CDP 就绪',
       });
       if (String(err?.message || '').includes('DevToolsActivePort')) {
-        void repairShortcuts(false);
+        void repairShortcuts(false).catch(logRepairError);
       }
     },
   });
   // 快捷方式自愈仅影响下次客户端启动，放到首轮挂载之后异步执行，不阻塞首屏注入
-  void repairShortcuts(false).catch(() => {});
+  void repairShortcuts(false).catch(logRepairError);
 }
 
 const scheduleSync = () => {
@@ -622,21 +629,19 @@ const scheduleAgySwitchRepair = () => {
     agySwitchTimer = null;
     watchAgySwitchConfig();
     try {
-      const { ensureAgySwitchLaunchConfig } = await loadLaunch();
-      if (stopping || !readPluginEnabled()) return;
+      if (stopping || readPluginEnabled() !== 'enabled' || !readSettings().patchAgySwitch) return;
       const result = await ensureAgySwitchLaunchConfig({ home: HOME, stateFile: LAUNCH_STATE_FILE });
-      const agySwitchReady = !result.detected || result.configured;
-      const patch = {
+      restrictPrivateFile(LAUNCH_STATE_FILE);
+      writeStatus({
         agySwitchDetected: result.detected,
         agySwitchConfigured: result.configured,
-      };
-      if (lastRepairResult) {
-        patch.launchConfigured = nativeLaunchSupported ? nativeLaunchConfigured && agySwitchReady : false;
-        lastRepairResult = { ...lastRepairResult, configured: patch.launchConfigured, agySwitch: result };
-      }
-      writeStatus(patch);
+        agySwitchConflict: Boolean(result.conflict),
+        agySwitchFixedPort: Boolean(result.fixedPort),
+      });
       if (result.repaired) logger.log(agySwitchRepairedMessage);
-    } catch {}
+    } catch (err) {
+      logRepairError(err);
+    }
   }, 200);
 };
 
@@ -695,21 +700,47 @@ async function startWebUiServer() {
     }
     return panelHtml;
   };
-  const handleGetState = () => ({ status: currentState, settings: readSettings() });
+  const handleGetState = () => {
+    const { avatar, shift, i18n, snow } = readSettings();
+    const {
+      state, attachedCount, message, launchConfigured, launchConflict, launchFixedPort,
+      agySwitchDetected, agySwitchConfigured, agySwitchConflict, agySwitchFixedPort,
+    } = currentState;
+    return {
+      status: {
+        state, attachedCount, message, launchConfigured, launchConflict, launchFixedPort,
+        agySwitchDetected, agySwitchConfigured, agySwitchConflict, agySwitchFixedPort,
+      },
+      settings: { avatar, shift, i18n, snow },
+    };
+  };
+  const requireEnabled = () => {
+    if (stopping || readPluginEnabled() !== 'enabled') {
+      throw Object.assign(new Error('插件未明确启用'), { code: 'NOT_ENABLED' });
+    }
+  };
   const handleUpdateSettings = async (body) => {
-    const next = { ...readJson(SETTINGS_FILE, {}) };
+    requireEnabled();
+    const { value: next, ok } = readStrictJsonObject(SETTINGS_FILE);
+    if (!ok) throw new Error('无法读取插件设置');
     for (const k of ['avatar', 'shift', 'i18n', 'snow']) {
       if (typeof body?.[k] === 'boolean') next[k] = body[k];
     }
-    atomicJson(SETTINGS_FILE, next);
+    atomicWriteJson(SETTINGS_FILE, next);
+    restrictPrivateFile(SETTINGS_FILE);
     await scheduleSync();
     return handleGetState();
   };
   const handleReinject = async () => {
+    requireEnabled();
     const count = watcher ? await watcher.reinjectNow() : 0;
     return { ok: true, updated: count };
   };
-  const handleRepairLaunch = async () => repairShortcuts(true);
+  const handleRepairLaunch = async () => {
+    requireEnabled();
+    const result = await repairShortcuts(true);
+    return { repaired: Boolean(result?.repaired), ...handleGetState() };
+  };
 
   try {
     const sdk = await import('sidecar_sdk');
@@ -728,11 +759,36 @@ async function startWebUiServer() {
   }
 
   // 当 Windows 未设置 NODE_PATH 解析 sidecar_sdk 时，启用标准库回退 HTTP 服务（仅监听 127.0.0.1）
+  // 宿主仅在面板入口传递初始凭据，后续 API 请求只使用请求头。
   const preloadScript =
-    "(function(){const p=new URLSearchParams(location.search);const t=p.get('token');" +
-    "window.sidecar={fetch:(u,o={})=>fetch(u,{...o,headers:{...(o.headers||{}),...(t?{'x-sidecar-token':t}:{})}})};})();";
+    "(function(){const url=new URL(location.href);const t=url.searchParams.get('token');" +
+    "if(t){url.searchParams.delete('token');history.replaceState(null,'',url);}" +
+    "window.sidecar={fetch:(u,o={})=>fetch(u,{...o,mode:'same-origin',headers:{...(o.headers||{}),...(t?{'X-DXL-Token':t}:{})}})};})();";
+  const digest = (value) => createHash('sha256').update(value).digest();
+  const expected = digest(token);
+  const authenticated = (headers) => {
+    const bearer = /^Bearer (.+)$/i.exec(headers.authorization || '')?.[1];
+    const supplied = bearer || headers['x-dxl-token'];
+    return typeof supplied === 'string' && timingSafeEqual(digest(supplied), expected);
+  };
   let actualPort = port;
-  const server = createServer((req, res) => {
+  // 由下方统一处理缺失和非法 Host，确保返回 403 并附上安全头。
+  const server = createServer({ requireHostHeader: false }, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const reject = (code, error) => {
+      res.writeHead(code, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error }));
+    };
+    const { host, origin } = req.headers;
+    if (req.headersDistinct.host?.length !== 1 ||
+        (host !== '127.0.0.1:' + actualPort && host !== 'localhost:' + actualPort)) {
+      return reject(403, 'forbidden');
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD' && origin !== undefined && origin !== 'http://' + host) {
+      return reject(403, 'forbidden');
+    }
     let url;
     try {
       url = new URL(req.url || '/', \`http://127.0.0.1:\${actualPort}\`);
@@ -741,18 +797,22 @@ async function startWebUiServer() {
       res.end('{"error":"bad request"}');
       return;
     }
-    if (req.method !== 'GET') {
-      const headerToken = typeof req.headers['x-sidecar-token'] === 'string' ? req.headers['x-sidecar-token'] : '';
-      const provided = headerToken || url.searchParams.get('token') || '';
-      if (provided !== token) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end('{"error":"unauthorized"}');
-        return;
-      }
+    if (url.pathname.startsWith('/api/') && !authenticated(req.headers)) {
+      return reject(401, 'unauthorized');
     }
     if (req.method === 'GET' && url.pathname === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(getPanelHtml());
+      try {
+        const html = getPanelHtml();
+        const script = html.match(/<script>([\\s\\S]*?)<\\/script>/)?.[1] || '';
+        const hash = digest(script.replace(/\\r\\n?/g, '\\n')).toString('base64');
+        res.setHeader('Content-Security-Policy',
+          "default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'self'; " +
+          "script-src 'self' 'sha256-" + hash + "'; style-src 'unsafe-inline'");
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(html);
+      } catch {
+        reject(500, 'panel unavailable');
+      }
       return;
     }
     if (req.method === 'GET' && url.pathname === '/preload.js') {
@@ -766,6 +826,7 @@ async function startWebUiServer() {
       return;
     }
     if (req.method === 'POST' && ['/api/settings', '/api/reinject', '/api/repair-launch'].includes(url.pathname)) {
+      if (stopping || readPluginEnabled() !== 'enabled') return reject(403, 'plugin not enabled');
       const chunks = [];
       let totalBytes = 0;
       let aborted = false;
@@ -807,9 +868,10 @@ async function startWebUiServer() {
                 : await handleRepairLaunch();
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(out));
-        } catch (e) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: e.message }));
+        } catch (err) {
+          if (err.code === 'NOT_ENABLED') return reject(403, 'plugin not enabled');
+          logger.warn('[冬雪莲] 面板操作失败：' + err.message);
+          reject(500, 'operation failed');
         }
       });
       return;
@@ -881,7 +943,6 @@ async function shutdown() {
     watcher = null;
   }
   writeStatus({ state: 'stopped', attachedCount: 0, message: 'Sidecar 已停止' });
-  unlinkPidFileIfOwned(SIDECAR_PID_FILE);
   await serverPromise.catch(() => {});
   if (serverHandle && typeof serverHandle.close === 'function') {
     await Promise.resolve(serverHandle.close()).catch(() => {});
@@ -894,13 +955,42 @@ process.on('SIGTERM', () => void shutdown());
 `;
 }
 
+function checkPluginPath(path, directory = false) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (stat.isSymbolicLink()) throw new Error(`插件路径不得为符号链接：${path}`);
+  if (directory ? !stat.isDirectory() : !stat.isFile()) {
+    throw new Error(`插件路径必须是${directory ? '目录' : '普通文件'}：${path}`);
+  }
+  return true;
+}
+
+// 逐层检查根目录以内的路径，避免中间目录为链接时越出根目录。
+function checkPluginFile(root, rel) {
+  const parts = rel.split(sep);
+  const file = parts.pop();
+  let dir = root;
+  for (const part of parts) {
+    dir = join(dir, part);
+    checkPluginPath(dir, true);
+  }
+  return checkPluginPath(join(dir, file));
+}
+
+function writePrivateJson(path, value) {
+  atomicWriteJson(path, value);
+  restrictPrivateFile(path);
+}
+
 /**
  * 安装冬雪莲为标准 Antigravity 插件（Sidecar 宿主托管模式）并配置快捷方式回环参数自愈。
  * 客户端更新时仅覆盖安装包自身，不会覆盖用户插件目录，实现免重装跨更新生效。
  * @param {object} [options]
+ * @param {boolean} [options.patchLaunch=true] 设为 false 关闭全部入口改造和后续自愈。
+ * @param {boolean} [options.patchAgySwitch=true] 设为 false 单独关闭 agy-switch 改造和自愈。
  */
 export async function installPlugin(options = {}) {
-  const rootDir = resolveRootPath(options.rootDir);
+  const rootDir = resolve(resolveRootPath(options.rootDir));
   const home = options.home || homedir();
   const env = options.env || process.env;
   const platform = options.platform || process.platform;
@@ -923,91 +1013,96 @@ export async function installPlugin(options = {}) {
   });
 
   readHostConfig(paths.configFile);
-  for (const target of [paths.pluginDir, paths.dataDir]) {
-    if (lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      throw new Error(`插件目标路径不得为符号链接：${target}`);
-    }
+  if (!options.pluginDir) checkPluginPath(paths.pluginsRoot, true);
+  checkPluginPath(paths.pluginDir, true);
+  checkPluginPath(paths.dataDir, true);
+  checkPluginPath(rootDir, true);
+  checkPluginPath(paths.compileCacheDir, true);
+  for (const path of [paths.configFile, paths.settingsFile, paths.launchStateFile, paths.statusFile,
+    paths.pidFile, paths.sidecarPidFile, paths.logFile, paths.payloadCacheFile,
+    getPayloadCacheScriptPath(paths.payloadCacheFile), getPayloadCacheFastPath(paths.payloadCacheFile)]) {
+    checkPluginPath(path);
   }
-  // 写入插件目录前预先校验所有必需打包文件存在（避免 --no-avatar 时缺文件导致半写覆盖）
-  for (const name of BUNDLED_SRC_FILES) {
-    const srcFile = join(rootDir, 'src', name);
-    if (!existsSync(srcFile)) {
-      throw new Error(`缺少插件必需源码文件：${srcFile}`);
-    }
-  }
-  for (const relAsset of BUNDLED_ASSET_FILES) {
-    const assetFile = join(rootDir, 'assets', relAsset);
-    if (!existsSync(assetFile)) {
-      throw new Error(`缺少插件必需资源文件：${assetFile}`);
-    }
-  }
-
-  // 编译成功后由 prepareRuntimePayload 创建缓存目录，随后才部署插件文件。
-  const { version } = prepareRuntimePayload({
-    rootDir,
-    avatar,
-    shift,
-    i18n,
-    snow,
-    i18nOverride,
-    cacheFile: paths.payloadCacheFile,
+  const userFile = join('user', 'i18n.override.json');
+  const files = [
+    ...BUNDLED_SRC_FILES.map((name) => join('src', name)),
+    ...BUNDLED_ASSET_FILES.map((name) => join('assets', name)),
+  ];
+  const hasUserFile = checkPluginFile(rootDir, userFile);
+  checkPluginPath(join(rootDir, 'package.json'));
+  const copies = files.map((rel) => {
+    if (!checkPluginFile(rootDir, rel)) throw new Error(`缺少插件必需文件：${join(rootDir, rel)}`);
+    return { source: join(rootDir, rel), rel };
   });
+  if (hasUserFile) copies.push({ source: join(rootDir, userFile), rel: userFile });
 
+  // 仓库内的额外词典随插件部署，显式指定的仓库外词典仍可独立热更新。
+  let deployedOverride = i18nOverride;
+  if (i18nOverride) {
+    const rel = relative(rootDir, i18nOverride);
+    if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
+      deployedOverride = undefined;
+      if (rel !== userFile && checkPluginFile(rootDir, rel)) {
+        const extra = join('user', 'i18n.extra.json');
+        copies.push({ source: i18nOverride, rel: extra });
+        deployedOverride = resolve(paths.pluginDir, extra);
+      }
+    }
+  }
+  const generated = [
+    'package.json', 'plugin.json', join('assets', 'logo.svg'),
+    ...[paths.sidecarManifestFile, paths.panelHtmlFile, paths.sidecarEntryFile]
+      .map((path) => relative(paths.pluginDir, path)),
+  ];
+  for (const { rel } of copies) checkPluginFile(paths.pluginDir, rel);
+  for (const rel of generated) checkPluginFile(paths.pluginDir, rel);
+  const retainedOverride = !hasUserFile && checkPluginFile(paths.pluginDir, userFile);
+
+  // 先编译验证，再部署；缓存按部署后的实际路径与时间戳计算指纹。
+  const flags = { avatar, shift, i18n, snow };
+  const payload = prepareRuntimePayload({ rootDir, ...flags, i18nOverride });
+  const { version } = payload;
+  ensurePrivateDir(paths.dataDir);
   mkdirSync(paths.sidecarDir, { recursive: true });
-  mkdirSync(join(paths.pluginDir, 'src'), { recursive: true });
-  mkdirSync(join(paths.pluginDir, 'assets'), { recursive: true });
-
-  for (const name of BUNDLED_SRC_FILES) {
-    cpSync(join(rootDir, 'src', name), join(paths.pluginDir, 'src', name));
-  }
-  for (const relAsset of BUNDLED_ASSET_FILES) {
-    const dest = join(paths.pluginDir, 'assets', relAsset);
+  for (const { source, rel } of copies) {
+    const dest = join(paths.pluginDir, rel);
     mkdirSync(dirname(dest), { recursive: true });
-    cpSync(join(rootDir, 'assets', relAsset), dest);
-  }
-  const userOverrideFile = join(rootDir, 'user', 'i18n.override.json');
-  if (existsSync(userOverrideFile)) {
-    mkdirSync(join(paths.pluginDir, 'user'), { recursive: true });
-    cpSync(userOverrideFile, join(paths.pluginDir, 'user', 'i18n.override.json'));
+    copyFileSync(source, dest);
+    if (dirname(rel) === 'user') restrictPrivateFile(dest);
   }
 
-  writeFileSync(
-    join(paths.pluginDir, 'package.json'),
-    `${JSON.stringify({ name: PLUGIN_ID, version, type: 'module', private: true }, null, 2)}\n`,
-    'utf8',
-  );
+  writePrivateJson(join(paths.pluginDir, 'package.json'), { name: PLUGIN_ID, version, type: 'module', private: true });
   writeFileSync(join(paths.pluginDir, 'assets', 'logo.svg'), buildPluginLogoSvg(), 'utf8');
-  writeFileSync(
-    paths.manifestFile,
-    `${JSON.stringify(
-      {
-        name: PLUGIN_ID,
-        display_name: PLUGIN_DISPLAY_NAME,
-        description: '面向 Google Antigravity 2.x 的冬雪莲暖纸白浅色主题与离线简体中文汉化插件',
-        version,
-        logo: 'assets/logo.svg',
-      },
-      null,
-      2,
-    )}\n`,
-    'utf8',
-  );
-  writeFileSync(
-    paths.sidecarManifestFile,
-    `${JSON.stringify(buildSidecarManifest(), null, 2)}\n`,
-    'utf8',
-  );
+  writePrivateJson(paths.manifestFile, {
+    name: PLUGIN_ID,
+    display_name: PLUGIN_DISPLAY_NAME,
+    description: '面向 Google Antigravity 2.x 的冬雪莲暖纸白浅色主题与离线简体中文汉化插件',
+    version,
+    logo: 'assets/logo.svg',
+  });
+  writePrivateJson(paths.sidecarManifestFile, buildSidecarManifest());
   writeFileSync(paths.panelHtmlFile, buildPluginPanelHtml(), 'utf8');
   writeFileSync(paths.sidecarEntryFile, buildSidecarEntrySource(), 'utf8');
+  // 保留用户直接放在部署目录的词典时，让 Sidecar 按实际内容编译。
+  if (!retainedOverride) {
+    const fingerprint = computePayloadFingerprint({
+      resolvedRoot: resolve(paths.pluginDir), ...flags, i18nOverride: deployedOverride,
+    });
+    writePayloadCache(paths.payloadCacheFile, fingerprint, payload);
+  }
 
-  atomicWriteJson(paths.settingsFile, {
+  const patchLaunch = options.patchLaunch !== false;
+  const patchAgySwitch = patchLaunch && options.patchAgySwitch !== false;
+  writePrivateJson(paths.settingsFile, {
+    patchLaunch,
+    patchAgySwitch,
     version,
     repoRoot: rootDir,
     avatar,
     shift,
     i18n,
     snow,
-    ...(i18nOverride ? { i18nOverride } : {}),
+    ...(deployedOverride ? { i18nOverride: deployedOverride } : {}),
     ...(options.port ? { port: options.port } : {}),
     installedAt: new Date().toISOString(),
   });
@@ -1017,7 +1112,7 @@ export async function installPlugin(options = {}) {
   const existingEntry = plugins[PLUGIN_ID] && typeof plugins[PLUGIN_ID] === 'object' ? { ...plugins[PLUGIN_ID] } : {};
   plugins[PLUGIN_ID] = { ...existingEntry, enabled: true };
   config.plugins = plugins;
-  atomicWriteJson(paths.configFile, config);
+  writePrivateJson(paths.configFile, config);
 
   const launch = await ensureDesktopLaunchConfig({
     platform,
@@ -1026,20 +1121,26 @@ export async function installPlugin(options = {}) {
     stateFile: paths.launchStateFile,
     execPowerShell: options.execPowerShell,
     systemDirs: options.systemDirs,
+    patchLaunch,
+    patchAgySwitch,
   });
+  restrictPrivateFile(paths.launchStateFile);
 
   const appPatch = getAppAsarStatus({ appAsar: options.appAsar, platform, env, home });
 
   logger.log(`[冬雪莲 v${version}] Antigravity 插件模式安装完成！`);
   logger.log(`  - 插件目录：${paths.pluginDir}`);
   logger.log(`  - Sidecar 声明：${paths.sidecarManifestFile}`);
-  logger.log(
-    `  - 快捷方式自愈：${launch.configured ? `已就绪（${launch.entrypoints.length} 个入口已带回环调试参数）` : '未检测到支持自动修改的桌面快捷方式'}`,
-  );
+  const launchSummary = (allowed, configured, conflict, fixedPort) => {
+    if (!allowed) return '已关闭自动改写';
+    if (conflict) return '调试参数冲突，已跳过冲突入口';
+    if (fixedPort) return '保留用户自定义固定端口';
+    return configured ? '已就绪' : '未配置';
+  };
+  logger.log(`  - 快捷方式自愈：${launchSummary(patchLaunch, launch.nativeConfigured, launch.nativeConflict, launch.nativeFixedPort)}`);
   if (launch.agySwitch?.detected) {
-    logger.log(
-      `  - agy-switch 切号适配：${launch.agySwitch.configured ? `已就绪（${launch.agySwitch.configPath}）` : `未配置（请检查 ${launch.agySwitch.configPath} 是否可读）`}`,
-    );
+    const { configured, conflict, fixedPort } = launch.agySwitch;
+    logger.log(`  - agy-switch 切号适配：${launchSummary(patchAgySwitch, configured, conflict, fixedPort)}`);
   }
   if (appPatch.patched) {
     logger.log(
@@ -1076,6 +1177,8 @@ export async function uninstallPlugin(options = {}) {
   });
 
   readHostConfig(paths.configFile);
+  checkPluginPath(paths.dataDir, true);
+  if (!options.pluginDir) checkPluginPath(paths.pluginsRoot, true);
   const savedSettings = existsSync(paths.settingsFile) ? readJsonObject(paths.settingsFile) : null;
   const savedPortNum = Number(savedSettings?.port);
   const validSavedPort =
@@ -1091,11 +1194,11 @@ export async function uninstallPlugin(options = {}) {
     if (config.sidecars && Object.prototype.hasOwnProperty.call(config.sidecars, `${PLUGIN_ID}/${PLUGIN_SIDECAR_NAME}`)) {
       delete config.sidecars[`${PLUGIN_ID}/${PLUGIN_SIDECAR_NAME}`];
     }
-    atomicWriteJson(paths.configFile, config);
+    writePrivateJson(paths.configFile, config);
   }
 
   // 再停止正在运行的 Sidecar，防止卸载撤回快捷方式期间被运行中 Sidecar 的自愈逻辑回写
-  const sidecarStop = tryStopWatcherByPidFile(paths.sidecarPidFile, logger);
+  const sidecarStop = tryStopWatcherByPidFile(paths.sidecarPidFile, logger, paths.sidecarEntryFile);
   let sidecarStillRunning = Boolean(sidecarStop.unverifiedAlive);
   if (sidecarStop.signaled && sidecarStop.pid) {
     const deadline = Date.now() + 1500;
@@ -1103,6 +1206,7 @@ export async function uninstallPlugin(options = {}) {
       await new Promise((r) => setTimeout(r, 40));
     }
     sidecarStillRunning = isProcessAlive(sidecarStop.pid);
+    cleanupExitedPidFile(paths.sidecarPidFile, sidecarStop.pid);
     if (sidecarStillRunning) {
       logger.warn(`[冬雪莲] 警告：Sidecar 进程 (PID ${sidecarStop.pid}) 在 1500ms 内尚未退出，将继续尝试清理配置。`);
     }
@@ -1118,15 +1222,17 @@ export async function uninstallPlugin(options = {}) {
     execPowerShell: options.execPowerShell,
   });
 
+  restrictPrivateFile(paths.launchStateFile);
   const portFile = options.portFile || getPortFilePath({ platform, env, home });
-  const removeRes = await removeOnce({
+  await removeOnce({
     ...options,
     port: effectivePort,
     portFile,
     pidFile: paths.pidFile,
+    scriptPath: paths.sidecarEntryFile,
     logger,
     skipAutostartHint: true,
-  }).catch(() => ({ stoppedWatcher: false }));
+  }).catch((err) => logger.warn(`[冬雪莲] 移除页面注入失败：${err.message}`));
 
   let removedPluginDir = false;
   if (existsSync(paths.pluginDir)) {
@@ -1140,22 +1246,15 @@ export async function uninstallPlugin(options = {}) {
   }
 
   unlinkQuietly(paths.statusFile);
-  unlinkQuietly(paths.pidFile);
-  if (!sidecarStillRunning) {
-    unlinkQuietly(paths.sidecarPidFile);
-  }
   unlinkQuietly(paths.payloadCacheFile);
   unlinkQuietly(getPayloadCacheScriptPath(paths.payloadCacheFile));
-  unlinkQuietly(paths.payloadCacheFile.endsWith('.json')
-    ? paths.payloadCacheFile.slice(0, -5) + '.fast.js'
-    : paths.payloadCacheFile + '.fast.js');
+  unlinkQuietly(getPayloadCacheFastPath(paths.payloadCacheFile));
   try {
     const stat = lstatSync(paths.compileCacheDir);
     if (!stat.isSymbolicLink() && stat.isDirectory()) {
       rmSync(paths.compileCacheDir, { recursive: true, force: true });
     }
   } catch {}
-  unlinkQuietly(`${paths.pidFile}.lock`);
   if (existsSync(paths.launchStateFile) && Object.keys(readJsonObject(paths.launchStateFile)).length === 0) {
     unlinkQuietly(paths.launchStateFile);
   }
@@ -1191,19 +1290,11 @@ export function getPluginStatus(options = {}) {
   });
 
   const installed = existsSync(paths.manifestFile) && existsSync(paths.sidecarManifestFile);
-  const config = readJsonObject(paths.configFile);
-  let enabled = false;
-  if (installed) {
-    if (config.plugins && typeof config.plugins === 'object') {
-      enabled =
-        Object.prototype.hasOwnProperty.call(config.plugins, PLUGIN_ID) &&
-        config.plugins[PLUGIN_ID]?.enabled !== false;
-    } else {
-      enabled = true;
-    }
-  }
+  const config = readStrictJsonObject(paths.configFile);
+  const enabled = installed && config.ok && config.value.plugins?.[PLUGIN_ID]?.enabled === true;
   const settings = existsSync(paths.settingsFile) ? readJsonObject(paths.settingsFile) : null;
-  const sidecarPid = readLiveWatcherPid(paths.sidecarPidFile) ?? readLiveWatcherPid(paths.pidFile);
+  const identity = { scriptPath: paths.sidecarEntryFile };
+  const sidecarPid = readLiveWatcherPid(paths.sidecarPidFile, identity) ?? readLiveWatcherPid(paths.pidFile, identity);
   const rawIntegration = existsSync(paths.statusFile) ? readJsonObject(paths.statusFile) : null;
   const integration =
     !sidecarPid && rawIntegration && rawIntegration.state === 'active'

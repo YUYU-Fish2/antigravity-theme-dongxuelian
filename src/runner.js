@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -107,52 +107,63 @@ export function prepareRuntimePayload({
   });
   const fastScript = fastCss ? buildFastPaintScript(fastCss, { shift, snow, version }) : '';
 
-  if (cacheFile) {
+  const payload = { css, fastCss, script, fastScript, version, fromCache: false };
+  if (cacheFile) writePayloadCache(cacheFile, fingerprint, payload);
+  return payload;
+}
+
+export function writePayloadCache(cacheFile, fingerprint, { script, fastScript, version }) {
+  const write = (path, content) => {
+    const tmp = `${path}.${randomUUID()}.tmp`;
+    writeFileSync(tmp, content, { flag: 'wx', mode: 0o600 });
     try {
-      mkdirSync(dirname(cacheFile), { recursive: true });
-      const scriptCacheFile = getPayloadCacheScriptPath(cacheFile);
-      const scriptTmp = `${scriptCacheFile}.${process.pid}.tmp`;
-      writeFileSync(scriptTmp, script, 'utf8');
-      renameSync(scriptTmp, scriptCacheFile);
+      renameSync(tmp, path);
+    } finally {
+      unlinkQuietly(tmp);
+    }
+  };
+  try {
+    mkdirSync(dirname(cacheFile), { recursive: true, mode: 0o700 });
+    const scriptFile = getPayloadCacheScriptPath(cacheFile);
+    write(scriptFile, script);
+    const meta = {
+      fingerprint,
+      version,
+      scriptSha256: createHash('sha256').update(script).digest('hex'),
+      scriptFile: basename(scriptFile),
+    };
+    if (fastScript) {
+      const fastFile = getPayloadCacheFastPath(cacheFile);
+      write(fastFile, fastScript);
+      meta.fastScriptSha256 = createHash('sha256').update(fastScript).digest('hex');
+      meta.fastScriptFile = basename(fastFile);
+    }
+    write(cacheFile, JSON.stringify(meta));
+  } catch {
+    // 写入缓存失败不影响正常注入流程
+  }
+}
 
-      let fastMeta = {};
-      if (fastScript) {
-        const fastCacheFile = getPayloadCacheFastPath(cacheFile);
-        const fastTmp = `${fastCacheFile}.${process.pid}.tmp`;
-        writeFileSync(fastTmp, fastScript, 'utf8');
-        renameSync(fastTmp, fastCacheFile);
-        fastMeta = {
-          fastScriptSha256: createHash('sha256').update(fastScript).digest('hex'),
-          fastScriptFile: basename(fastCacheFile),
-        };
-      }
-
-      const scriptSha256 = createHash('sha256').update(script).digest('hex');
-      const metaTmp = `${cacheFile}.${process.pid}.tmp`;
-      writeFileSync(
-        metaTmp,
-        JSON.stringify({
-          fingerprint,
-          version,
-          scriptSha256,
-          scriptFile: basename(scriptCacheFile),
-          ...fastMeta,
-        }),
-        'utf8',
-      );
-      renameSync(metaTmp, cacheFile);
-    } catch {
-      // 写入缓存失败不影响正常注入流程
+function pageResults(ordered = [], errors = []) {
+  const results = [];
+  const skipped = [];
+  for (const page of ordered) {
+    if (!page) continue;
+    const outcome = page.evalResult ?? page.summary;
+    if (outcome?.skipped || outcome?.injected === false || outcome?.removed === false) {
+      skipped.push(page);
+    } else {
+      results.push(page);
     }
   }
-
-  return { css, fastCss, script, fastScript, version, fromCache: false };
+  const failures = errors.filter(Boolean);
+  return { results, skipped, failures, skippedCount: skipped.length, failedCount: failures.length };
 }
 
 /**
  * 单次连接所有已打开的 Antigravity 页面并注入冬雪莲主题。
  * @param {object} [options]
- * @returns {Promise<{ port: number, injectedCount: number, results: Array<any> }>}
+ * @returns {Promise<{ port: number, injectedCount: number } & ReturnType<typeof pageResults>>}
  */
 export async function injectOnce(options = {}) {
   const {
@@ -174,7 +185,7 @@ export async function injectOnce(options = {}) {
   const pages = await listPages(targetPort, { fetchImpl, timeoutMs });
   if (pages.length === 0) {
     logger.warn(`[冬雪莲] 在端口 ${targetPort} 未发现可注入的 Antigravity 页面窗口。`);
-    return { port: targetPort, injectedCount: 0, results: [], failures: [] };
+    return { port: targetPort, injectedCount: 0, ...pageResults() };
   }
 
   const { script, version } = prepareRuntimePayload({ rootDir, avatar, shift, i18n, snow, i18nOverride });
@@ -206,23 +217,23 @@ export async function injectOnce(options = {}) {
       await session.close().catch(() => {});
     }
   });
-  const results = orderedResults.filter(Boolean);
-  const failures = orderedFailures.filter(Boolean);
+  const report = pageResults(orderedResults, orderedFailures);
+  const { results, failures, skippedCount } = report;
 
-  if (results.length === 0) {
+  if (failures.length === pages.length) {
     throw new Error(`全部 ${failures.length} 个页面注入失败：${failures.map((f) => f.error).join('；')}`);
   }
   logger.log(
-    `[冬雪莲 v${version}] 已向 ${results.length} 个 Antigravity 页面注入主题（端口 ${targetPort}）${failures.length ? `，${failures.length} 个页面失败` : ''}。`,
+    `[冬雪莲 v${version}] 已向 ${results.length} 个 Antigravity 页面注入主题（端口 ${targetPort}）${skippedCount ? `，跳过 ${skippedCount} 个页面` : ''}${failures.length ? `，${failures.length} 个页面失败` : ''}。`,
   );
-  return { port: targetPort, injectedCount: results.length, results, failures };
+  return { port: targetPort, injectedCount: results.length, ...report };
 }
 
 /**
  * 停止可能运行中的监听进程，并从已打开的页面中移除全部注入样式、属性与头像。
  * 若 Antigravity 未运行，则优雅退出而不报错。
  * @param {object} [options]
- * @returns {Promise<{ running: boolean, port: number|null, stoppedWatcher: boolean, removedCount: number, results: Array<any> }>}
+ * @returns {Promise<{ running: boolean, port: number|null, stoppedWatcher: boolean, removedCount: number } & ReturnType<typeof pageResults>>}
  */
 export async function removeOnce(options = {}) {
   const resolvedRoot = resolveRootPath(options.rootDir);
@@ -236,9 +247,9 @@ export async function removeOnce(options = {}) {
     logger = console,
   } = options;
 
-  const { signaled: stoppedWatcher, pid: watcherPid } = tryStopWatcherByPidFile(pidFile, logger);
+  const { signaled, pid: watcherPid } = tryStopWatcherByPidFile(pidFile, logger, options.scriptPath);
   let watcherStillRunning = false;
-  if (stoppedWatcher && watcherPid) {
+  if (signaled && watcherPid) {
     const deadline = Date.now() + 1200;
     while (isProcessAlive(watcherPid) && Date.now() < deadline) {
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 40));
@@ -250,6 +261,7 @@ export async function removeOnce(options = {}) {
     cleanupExitedPidFile(pidFile, watcherPid);
   }
 
+  const stoppedWatcher = signaled && !watcherStillRunning;
   let effectivePort = port;
   if (effectivePort === undefined) {
     try {
@@ -278,7 +290,7 @@ export async function removeOnce(options = {}) {
       port: targetPort ?? null,
       stoppedWatcher,
       removedCount: 0,
-      results: [],
+      ...pageResults(),
     };
   }
 
@@ -302,11 +314,11 @@ export async function removeOnce(options = {}) {
       await session.close().catch(() => {});
     }
   });
-  const results = orderedResults.filter(Boolean);
-  const failures = orderedFailures.filter(Boolean);
+  const report = pageResults(orderedResults, orderedFailures);
+  const { results, failures, skippedCount } = report;
 
   logger.log(
-    `[冬雪莲] 已从 ${results.length} 个 Antigravity 页面移除主题样式与 DOM 标记${failures.length ? `（${failures.length} 个页面失败，可重启客户端彻底还原）` : ''}。`,
+    `[冬雪莲] 已从 ${results.length} 个 Antigravity 页面移除主题样式与 DOM 标记${skippedCount ? `，跳过 ${skippedCount} 个页面` : ''}${failures.length ? `（${failures.length} 个页面失败，可重启客户端彻底还原）` : ''}。`,
   );
   if (!options.skipAutostartHint && existsSync(join(resolvedRoot, '.runtime', 'install-state.json'))) {
     logger.log('[冬雪莲] 提示：当前仍启用开机/登录自启，如需彻底取消请执行 npm run uninstall-theme（或双击 uninstall.bat）。');
@@ -316,7 +328,6 @@ export async function removeOnce(options = {}) {
     port: targetPort,
     stoppedWatcher,
     removedCount: results.length,
-    results,
-    failures,
+    ...report,
   };
 }

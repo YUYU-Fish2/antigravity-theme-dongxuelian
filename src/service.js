@@ -13,6 +13,7 @@ import { promisify } from 'node:util';
 import { getAppAsarStatus } from './asar.js';
 import { getPortFilePath, listPages, readPort } from './cdp.js';
 import { getPluginStatus } from './plugin.js';
+import { ensurePrivateDir, restrictPrivateFile } from './watch.js';
 import {
   cleanupExitedPidFile,
   isProcessAlive,
@@ -41,12 +42,23 @@ export const DAEMON_NODE_ARGS = Object.freeze([
   '--max-old-space-size=24',
 ]);
 
+function templateValue(value) {
+  const text = String(value);
+  if (/[\r\n\0]/.test(text)) throw new Error('自启路径和参数不得包含 CR、LF 或 NUL 控制字符');
+  return text;
+}
+
+function writePrivateFile(path, contents) {
+  restrictPrivateFile(path);
+  writeFileSync(path, contents, { mode: 0o600 });
+}
+
 function escapePsSingleQuote(value) {
-  return String(value).replaceAll("'", "''");
+  return templateValue(value).replaceAll("'", "''");
 }
 
 function escapeXml(value) {
-  return String(value)
+  return templateValue(value)
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
@@ -55,7 +67,7 @@ function escapeXml(value) {
 }
 
 function quoteShellArg(arg) {
-  const s = String(arg);
+  const s = templateValue(arg);
   if (/^[A-Za-z0-9_./:=-]+$/.test(s)) {
     return s;
   }
@@ -65,7 +77,8 @@ function quoteShellArg(arg) {
     .replaceAll('$', '\\$')
     .replaceAll('`', '\\`')
     .replaceAll('%', '%%');
-  return `"${escaped}"`;
+  // Desktop Entry 先解码字符串值，再解析 Exec 的双引号与转义。
+  return `"${escaped.replaceAll('\\', '\\\\')}"`;
 }
 
 /**
@@ -83,9 +96,9 @@ export function buildPowerShellEncodedCommand(script) {
  * @param {string} [cwd]
  */
 export function normalizeInstallOptions(options = {}, cwd = process.cwd()) {
-  const overrideRaw = typeof options.i18nOverride === 'string' ? options.i18nOverride.trim() : '';
+  const overrideRaw = typeof options.i18nOverride === 'string' ? templateValue(options.i18nOverride).trim() : '';
   return {
-    port: options.port !== undefined && options.port !== null ? Number(options.port) : undefined,
+    port: options.port !== undefined && options.port !== null ? Number(templateValue(options.port)) : undefined,
     avatar: options.avatar !== false,
     shift: options.shift !== false,
     i18n: options.i18n !== false,
@@ -106,7 +119,7 @@ export function buildWatchDaemonArgs(options = {}, { includeIfNotRunning = true 
     args.push('--if-not-running');
   }
   if (options.port !== undefined && options.port !== null) {
-    args.push('--port', String(options.port));
+    args.push('--port', templateValue(options.port));
   }
   if (options.avatar === false) {
     args.push('--no-avatar');
@@ -121,7 +134,7 @@ export function buildWatchDaemonArgs(options = {}, { includeIfNotRunning = true 
     args.push('--no-snow');
   }
   if (options.i18nOverride) {
-    args.push('--i18n-override', String(options.i18nOverride));
+    args.push('--i18n-override', templateValue(options.i18nOverride));
   }
   return args;
 }
@@ -140,12 +153,13 @@ export function buildWindowsVbsScript({
   pidFile = join(String(rootDir), '.watch.pid'),
 }) {
   const cmdParts = [nodePath, ...nodeArgs, watchScriptPath, ...daemonArgs].map(
-    (part) => `"${String(part).replaceAll('"', '""')}"`,
+    (part) => `"${templateValue(part).replaceAll('"', '""')}"`,
   );
   const fullCmd = cmdParts.join(' ');
   const vbsCmd = fullCmd.replaceAll('"', '""');
-  const vbsDir = String(rootDir).replaceAll('"', '""');
-  const vbsPid = String(pidFile).replaceAll('"', '""');
+  const vbsDir = templateValue(rootDir).replaceAll('"', '""');
+  const vbsPid = templateValue(pidFile).replaceAll('"', '""');
+  const vbsEntry = cmdParts.slice(0, nodeArgs.length + 2).join(' ').replaceAll('"', '""');
   return [
     'Option Explicit',
     'Dim shell, fso, pidFile, exitCode',
@@ -154,7 +168,7 @@ export function buildWindowsVbsScript({
     `shell.CurrentDirectory = "${vbsDir}"`,
     `pidFile = "${vbsPid}"`,
     'Function IsWatcherAlive()',
-    '  Dim ts, pidText, wmi, procs',
+    '  Dim ts, pidText, wmi, procs, proc',
     '  IsWatcherAlive = False',
     '  On Error Resume Next',
     '  If fso.FileExists(pidFile) Then',
@@ -163,9 +177,11 @@ export function buildWindowsVbsScript({
     '    ts.Close',
     '    If Len(pidText) > 0 And IsNumeric(pidText) Then',
     '      Set wmi = GetObject("winmgmts:\\\\.\\root\\cimv2")',
-    `      Set procs = wmi.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE ProcessId = " & CLng(pidText) & " AND CommandLine LIKE '%watch.js%'")`,
+    '      Set procs = wmi.ExecQuery("SELECT CommandLine FROM Win32_Process WHERE ProcessId = " & CLng(pidText))',
     '      If Err.Number = 0 Then',
-    '        If procs.Count > 0 Then IsWatcherAlive = True',
+    '        For Each proc In procs',
+    `          If InStr(1, proc.CommandLine, "${vbsEntry}", vbTextCompare) = 1 Then IsWatcherAlive = True`,
+    '        Next',
     '      End If',
     '    End If',
     '  End If',
@@ -180,6 +196,8 @@ export function buildWindowsVbsScript({
     '  If Not fso.FileExists(pidFile) Then WScript.Quit 0',
     '  If IsWatcherAlive() Then WScript.Quit 0',
     '  WScript.Sleep 1500',
+    // 外部停止方会在确认退出后才清理 PID，冷却结束时须再次检查。
+    '  If Not fso.FileExists(pidFile) Then WScript.Quit 0',
     'Loop',
     '',
   ].join('\r\n');
@@ -248,7 +266,7 @@ export function buildLinuxDesktopEntry({
     'Name=Antigravity 冬雪莲主题守护',
     'Comment=后台自动监听 Antigravity 桌面端并无损注入冬雪莲主题与汉化',
     `Exec=${execLine}`,
-    `Path=${rootDir}`,
+    `Path=${templateValue(rootDir).replaceAll('\\', '\\\\')}`,
     'Terminal=false',
     'Hidden=false',
     'X-GNOME-Autostart-enabled=true',
@@ -312,7 +330,6 @@ async function registerAutostart({
   execFileImpl = execFileAsync,
 }) {
   const paths = getRuntimePaths(rootDir);
-  mkdirSync(paths.runtimeDir, { recursive: true });
   const daemonArgs = buildWatchDaemonArgs(normalizedOptions, { includeIfNotRunning: true });
 
   if (platform === 'win32') {
@@ -389,7 +406,7 @@ async function registerAutostart({
       options: normalizedOptions,
       installedAt: new Date().toISOString(),
     };
-    writeFileSync(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+    writePrivateFile(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`);
     return state;
   }
 
@@ -405,9 +422,13 @@ async function registerAutostart({
       logFile: paths.logFile,
       nodeArgs: DAEMON_NODE_ARGS,
     });
-    writeFileSync(plistFile, plist, 'utf8');
+    writePrivateFile(plistFile, plist);
     await execFileImpl('launchctl', ['unload', plistFile]).catch(() => {});
-    await execFileImpl('launchctl', ['load', '-w', plistFile]).catch(() => {});
+    try {
+      await execFileImpl('launchctl', ['load', '-w', plistFile]);
+    } catch (err) {
+      throw new Error(`launchctl 注册 ${plistFile} 失败：${err.message}`, { cause: err });
+    }
     const state = {
       version,
       platform,
@@ -417,7 +438,7 @@ async function registerAutostart({
       options: normalizedOptions,
       installedAt: new Date().toISOString(),
     };
-    writeFileSync(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+    writePrivateFile(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`);
     return state;
   }
 
@@ -430,7 +451,7 @@ async function registerAutostart({
     daemonArgs,
     nodeArgs: DAEMON_NODE_ARGS,
   });
-  writeFileSync(desktopFile, desktop, 'utf8');
+  writePrivateFile(desktopFile, desktop);
   const state = {
     version,
     platform,
@@ -440,7 +461,7 @@ async function registerAutostart({
     options: normalizedOptions,
     installedAt: new Date().toISOString(),
   };
-  writeFileSync(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  writePrivateFile(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`);
   return state;
 }
 
@@ -573,14 +594,14 @@ async function queryAutostart({
 }
 
 async function stopExistingWatcher(pidFile, logger, isAliveImpl = isProcessAlive) {
-  const { signaled, pid } = tryStopWatcherByPidFile(pidFile, logger);
-  if (!signaled || !pid) {
-    return false;
-  }
+  const { signaled, pid, unverifiedAlive } = tryStopWatcherByPidFile(pidFile, logger);
+  if (unverifiedAlive) throw new Error(`未能安全停止 PID ${pid}，已保留原 PID 文件。`);
+  if (!signaled || !pid) return false;
   const deadline = Date.now() + 1500;
   while (Date.now() < deadline && isAliveImpl(pid)) {
     await new Promise((r) => setTimeout(r, 50));
   }
+  if (isAliveImpl(pid)) throw new Error(`监听进程 (PID ${pid}) 尚未退出，已保留原 PID 文件。`);
   cleanupExitedPidFile(pidFile, pid);
   return true;
 }
@@ -603,7 +624,7 @@ function readLivePidWithChecker(pidFile, isAliveImpl) {
     return null;
   }
   try {
-    const candidate = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+    const candidate = Number(readFileSync(pidFile, 'utf8').trim());
     if (Number.isInteger(candidate) && candidate > 0 && isAliveImpl(candidate)) {
       return candidate;
     }
@@ -663,7 +684,7 @@ async function startBackgroundDaemon({
     }
     if (existsSync(pidFile)) {
       try {
-        const pidNum = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+        const pidNum = Number(readFileSync(pidFile, 'utf8').trim());
         if (pidNum === child.pid && isAliveImpl(pidNum)) {
           return { pid: pidNum };
         }
@@ -740,6 +761,9 @@ export async function installTheme(options = {}) {
   const isAliveImpl = options.isAliveImpl || isProcessAlive;
   const fetchImpl = options.fetchImpl;
 
+  templateValue(rootDir);
+  templateValue(nodePath);
+  ensurePrivateDir(paths.runtimeDir);
   // 预先校验资源、CSS 与词典并预热磁盘缓存，参数异常快速失败且让后台守护首次启动即命中热缓存
   const { version } = prepareRuntimePayload({
     rootDir,

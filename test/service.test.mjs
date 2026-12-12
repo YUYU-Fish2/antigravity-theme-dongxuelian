@@ -24,6 +24,7 @@ import {
   readLiveWatcherPid,
   removeOnce,
   rotateLogIfNeeded,
+  tryStopWatcherByPidFile,
   watchLoop,
 } from '../src/runner.js';
 import {
@@ -362,6 +363,77 @@ test('normalizeInstallOptions 与 buildWatchDaemonArgs 正确标准化选项并�
   assert.deepEqual(noGuardArgs, ['--daemon']);
 });
 
+test('自启模板拒绝路径、参数中的 CR、LF、NUL，Linux Exec 双层转义', () => {
+  const base = { nodePath: 'node', rootDir: '/tmp/dxl', watchScriptPath: '/tmp/dxl/bin/watch.js',
+    daemonArgs: ['--daemon'], logFile: '/tmp/dxl/watch.log' };
+  for (const build of [buildWindowsVbsScript, buildMacLaunchAgentPlist, buildLinuxDesktopEntry]) {
+    for (const control of ['\r', '\n', '\0']) {
+      const bad = '/path' + control + 'Exec=other';
+      for (const patch of [{ rootDir: bad }, { nodePath: bad }, { watchScriptPath: bad },
+        { nodeArgs: [bad] }, { daemonArgs: [bad] }]) {
+        assert.throws(() => build({ ...base, ...patch }), /控制字符/);
+      }
+      assert.throws(() => buildWindowsVbsScript({ ...base, pidFile: bad }), /控制字符/);
+      assert.throws(() => buildMacLaunchAgentPlist({ ...base, logFile: bad }), /控制字符/);
+      assert.throws(() => buildMacLaunchAgentPlist({ ...base, label: bad }), /控制字符/);
+    }
+  }
+  const entry = buildLinuxDesktopEntry({ ...base, daemonArgs: [String.raw`a\b%U`] });
+  assert.ok(entry.includes(String.raw`"a\\\\b%%U"`));
+});
+
+test('launchctl 注册失败时明确报错且不启动守护或写入成功状态', async (t) => {
+  const rootDir = createIsolatedRepoCopy();
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  await assert.rejects(installTheme({
+    rootDir, home: rootDir, platform: 'darwin', env: {},
+    execFileImpl: async (_, [action]) => { throw new Error(action + ' failed'); },
+    spawnImpl: () => assert.fail('不应在注册失败后启动'),
+  }), /launchctl.*load failed/);
+  assert.equal(existsSync(join(rootDir, '.runtime', 'install-state.json')), false);
+});
+
+function spawnPidFixture(t, foreign = false) {
+  const dir = mkdtempSync(join(tmpdir(), 'dxl-pid-'));
+  const pidFile = join(dir, '.watch.pid');
+  mkdirSync(join(dir, 'bin'));
+  const entry = join(dir, 'bin', 'watch.js');
+  const script = foreign ? join(dir, 'dev-server.js') : entry;
+  writeFileSync(script, 'setInterval(() => {}, 1000)');
+  const child = spawn(process.execPath, [script, foreign ? entry : '--daemon'], {
+    stdio: 'ignore', windowsHide: true,
+  });
+  t.after(() => {
+    child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(pidFile, String(child.pid));
+  return { child, pidFile };
+}
+
+test('无关 Node 开发服务即便参数含 watch.js 也不会被识别为守护或收到终止信号', (t) => {
+  const { child, pidFile } = spawnPidFixture(t, true);
+  assert.equal(readLiveWatcherPid(pidFile), null);
+  assert.equal(tryStopWatcherByPidFile(pidFile).signaled, false);
+  assert.equal(process.kill(child.pid, 0), true);
+  assert.equal(readFileSync(pidFile, 'utf8'), String(child.pid));
+});
+
+test('终止失败或刚发送信号且尚未退出时保留原 PID 文件', (t) => {
+  const { child, pidFile } = spawnPidFixture(t);
+  const kill = process.kill;
+  let denied;
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (pid !== child.pid || signal !== 'SIGTERM') return kill(pid, signal);
+    if (denied) throw Object.assign(new Error('denied'), { code: 'EPERM' });
+    return true;
+  });
+  for (denied of [true, false]) {
+    assert.equal(tryStopWatcherByPidFile(pidFile).signaled, !denied);
+    assert.equal(readFileSync(pidFile, 'utf8'), String(child.pid));
+  }
+});
+
 test('脚本模板生成函数正确处理中文路径与特殊字符转义', () => {
   const script = `$target = 'E:\\AGY_workspace\\主题开发\\run.vbs'`;
   const encoded = buildPowerShellEncodedCommand(script);
@@ -382,9 +454,11 @@ test('脚本模板生成函数正确处理中文路径与特殊字符转义', ()
   assert.ok(vbs.includes(', 0, True'));
   assert.ok(vbs.includes('If Not fso.FileExists(pidFile) Then WScript.Quit 0'));
   assert.ok(vbs.includes('Loop'));
-  // 启动快速检查：PID 存活且命令行包含 watch.js 时直接退出，不重复拉起
+  assert.match(vbs, /WScript\.Sleep 1500\s+If Not fso\.FileExists\(pidFile\) Then WScript\.Quit 0/);
+  // 启动检查应精确匹配本项目脚本路径
   assert.ok(vbs.includes('pidFile = "E:\\AGY_workspace\\主题开发\\.watch.pid"'));
-  assert.ok(vbs.includes("CommandLine LIKE '%watch.js%'"));
+  assert.ok(!vbs.includes("CommandLine LIKE '%watch.js%'"));
+  assert.ok(vbs.includes('InStr('));
   assert.ok(vbs.includes('WScript.Quit 0'));
   assert.ok(vbs.indexOf('WScript.Quit 0') < vbs.indexOf('shell.Run("'));
 
@@ -441,8 +515,11 @@ test('rotateLogIfNeeded 正确轮转超限日志，--if-not-running 不重复启
     assert.ok(readFileSync(rotatedFile, 'utf8').includes('line-1-'));
     assert.ok(readFileSync(logFile, 'utf8').includes('line-2-'));
 
-    // --if-not-running 验证：当 pidFile 指向另一个存活 Node 进程时，watchLoop 立即跳过并安全返回
-    dummyChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    // 使用同一安装目录中的守护入口模拟存活进程。
+    const entry = join(tempDir, 'bin', 'watch.js');
+    mkdirSync(join(tempDir, 'bin'));
+    writeFileSync(entry, 'setInterval(() => {}, 1000)');
+    dummyChild = spawn(process.execPath, [entry, '--daemon'], {
       stdio: 'ignore',
       windowsHide: true,
     });
@@ -882,11 +959,11 @@ test('回归测试：Linux .desktop Exec= 严格转义特殊字符，watchLoop -
   const execLine = desktop.split('\n').find((l) => l.startsWith('Exec='));
   assert.ok(execLine);
   assert.ok(
-    execLine.includes('"/home/u/dir\\$1/dir%%20a/dir\\\\b/\\`tick\\`/bin/watch.js"'),
+    execLine.includes('"/home/u/dir\\\\$1/dir%%20a/dir\\\\\\\\b/\\\\`tick\\\\`/bin/watch.js"'),
     `Exec= 转义结果不符合预期：${execLine}`,
   );
   assert.ok(
-    execLine.includes('"/home/u/a \\"b\\"/100%%.json"'),
+    execLine.includes('"/home/u/a \\\\"b\\\\"/100%%.json"'),
     `Exec= 参数引号与百分号转义不符合预期：${execLine}`,
   );
 
@@ -901,6 +978,7 @@ test('回归测试：Linux .desktop Exec= 严格转义特殊字符，watchLoop -
     const silent = { log() {}, warn() {}, error() {} };
     await watchLoop({
       rootDir: ${JSON.stringify(REPO_ROOT)},
+      payloadCacheFile: ${JSON.stringify(join(dir, 'payload-cache.json'))},
       pidFile: ${JSON.stringify(pidFile)},
       logFile: ${JSON.stringify(logFile)},
       portFile: ${JSON.stringify(portFile)},
@@ -911,9 +989,13 @@ test('回归测试：Linux .desktop Exec= 严格转义特殊字符，watchLoop -
   `;
   const children = [];
   try {
+    const entry = join(dir, 'bin', 'watch.js');
+    mkdirSync(join(dir, 'bin'));
+    writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
+    writeFileSync(entry, childScript);
     for (let i = 0; i < 2; i++) {
       children.push(
-        spawn(process.execPath, ['--input-type=module', '-e', childScript], {
+        spawn(process.execPath, [entry, '--daemon'], {
           stdio: 'ignore',
           windowsHide: true,
         }),

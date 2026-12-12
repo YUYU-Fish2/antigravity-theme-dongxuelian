@@ -149,7 +149,7 @@ export function compactInjectJs(source) {
  * @param {Function} restoreDomFn
  */
 function cleanupDxlDom(styleId, restoreDomFn) {
-  if (typeof window === 'object' && window && window.__dxlEnterTimer) {
+  if (window.__dxlEnterTimer) {
     try {
       clearTimeout(window.__dxlEnterTimer);
     } catch {
@@ -157,17 +157,9 @@ function cleanupDxlDom(styleId, restoreDomFn) {
     }
     delete window.__dxlEnterTimer;
   }
-  const styleEl = document.getElementById(styleId);
-  if (styleEl) styleEl.remove();
-  const html = document.documentElement;
-  if (html) {
-    html.removeAttribute('data-dxl-theme');
-    html.removeAttribute('data-dxl-shift');
-    html.removeAttribute('data-dxl-snow');
-    html.removeAttribute('data-dxl-entering');
-    html.removeAttribute('data-dxl-entered');
-    html.removeAttribute('data-dxl-art-ready');
-    html.removeAttribute('data-dxl-art-fade');
+  document.getElementById(styleId)?.remove();
+  for (const key of ['theme', 'shift', 'snow', 'entering', 'entered', 'art-ready', 'art-fade']) {
+    document.documentElement?.removeAttribute('data-dxl-' + key);
   }
   for (const el of document.querySelectorAll('[data-dxl-stage]')) {
     el.removeAttribute('data-dxl-stage');
@@ -226,24 +218,31 @@ export function buildInjectScript(
   return `${prefix}\nconst CFG = ${JSON.stringify(config)};\n${i18nHeader}\n${snowHeader}\n${INJECT_SUFFIX_BODY}`;
 }
 
-const INJECT_PREFIX = compactInjectJs(`(() => {
-  const isAntigravityAppUrl = ${compactInjectJs(isAntigravityAppUrl.toString())};
+// 三条页面路径共用同一判定。只有卸载可凭旧主题痕迹放宽宿主特征检查。
+function hostSkipReason(isCandidate) {
   try {
-    if (typeof window === 'object' && window && window.top && window.top !== window) {
-      return { injected: false, skipped: 'subframe' };
-    }
+    if (window.top && window.top !== window) return 'subframe';
   } catch {
-    return { injected: false, skipped: 'subframe' };
+    return 'subframe';
   }
-  if (
-    typeof location === 'object' &&
-    location &&
-    typeof location.href === 'string' &&
-    location.href &&
-    !isAntigravityAppUrl(location.href)
-  ) {
-    return { injected: false, skipped: 'foreign-url' };
-  }`);
+  if (!isCandidate(location.href)) return 'foreign-url';
+  if (location.protocol === 'vscode-file:' ||
+      window.electronNative || window.electronUpdater || window.agyComputerPreview) return;
+  const body = document.body;
+  if (body && (
+    ['theme-standalone', 'theme-light', 'theme-dark'].some(c => body.classList.contains(c)) ||
+    document.querySelector('[data-testid="app-logo-menu-trigger"],[data-testid="app-icon-new-conversation-button"],[data-testid="sidebar-navigation-items"],[data-main-content-body],.bg-sidebar')
+  )) return;
+  return 'non-antigravity-host';
+}
+
+const HOST_CHECK = compactInjectJs(`const skipped = (${hostSkipReason})(${isAntigravityAppUrl});`);
+const INJECT_PREFIX = compactInjectJs(`(function inject() {
+  ${HOST_CHECK}
+  if (skipped === 'non-antigravity-host' && !document.body && document.readyState === 'loading') {
+    return new Promise(done => document.addEventListener('DOMContentLoaded', done, { once: true })).then(inject);
+  }
+  if (skipped) return { injected: false, skipped };`);
 
 /**
  * 构建首屏极速骨架注入脚本（仅含纯 CSS 色彩令牌与底色规则，不含 Base64 大图与汉化），
@@ -365,20 +364,14 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
   let avatarFadeTimer = 0;
 
   const isLightTheme = () => Boolean(document.body && document.body.classList.contains('theme-light'));
-  const prefersReducedMotion = () =>
-    Boolean(
-      typeof window === 'object' &&
-      window &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches,
-    );
+  const prefersReducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
   const clearEntranceTimer = () => {
     if (enterTimer) {
       clearTimeout(enterTimer);
       enterTimer = 0;
     }
-    if (typeof window === 'object' && window && window.__dxlEnterTimer) {
+    if (window.__dxlEnterTimer) {
       clearTimeout(window.__dxlEnterTimer);
       delete window.__dxlEnterTimer;
     }
@@ -417,10 +410,7 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
       html.setAttribute('data-dxl-entering', 'true');
     }
     if (typeof setTimeout === 'function' && !enterTimer) {
-      if (typeof window === 'object' && window && window.__dxlEnterTimer) {
-        clearTimeout(window.__dxlEnterTimer);
-        delete window.__dxlEnterTimer;
-      }
+      clearEntranceTimer();
       enterTimer = setTimeout(() => {
         enterTimer = 0;
         if (document.documentElement) {
@@ -444,12 +434,7 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
     if (html.getAttribute('data-dxl-art-ready') === 'true' || artDecodeInFlight) {
       return;
     }
-    const ImageCtor =
-      typeof Image === 'function'
-        ? Image
-        : typeof window === 'object' && window && typeof window.Image === 'function'
-          ? window.Image
-          : null;
+    const ImageCtor = window.Image;
     if (!readingUri || !ImageCtor || prefersReducedMotion()) {
       html.removeAttribute('data-dxl-art-fade');
       html.setAttribute('data-dxl-art-ready', 'true');
@@ -1013,6 +998,17 @@ const INJECT_SNOW_DECL = compactInjectJs(`const createSnowController = ${compact
  * 卸载脚本表达式：清理样式节点、观察器、舞台属性、侧边栏头像、微雪霜晶与界面汉化痕迹。
  */
 export const REMOVE_EXPRESSION = compactInjectJs(`(() => {
+  ${HOST_CHECK}
+  const hasTraces = () => {
+    if (window.__dxlCleanup || document.getElementById('dxl-antigravity-theme')) return true;
+    if (!document.documentElement) return false;
+    const walker = document.createTreeWalker(document.documentElement, 1);
+    do {
+      if (walker.currentNode.getAttributeNames().some(name => name.startsWith('data-dxl-'))) return true;
+    } while (walker.nextNode());
+    return false;
+  };
+  if (skipped && (skipped !== 'non-antigravity-host' || !hasTraces())) return { removed: false, skipped };
   const cleanupDxlDom = ${compactInjectJs(cleanupDxlDom.toString())};
   const restoreI18nDom = ${compactInjectJs(restoreI18nDom.toString())};
   const removedStyle = document.getElementById('dxl-antigravity-theme') ? 1 : 0;

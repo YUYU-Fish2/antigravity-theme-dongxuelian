@@ -8,15 +8,17 @@ import fs, {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer as createNetServer } from 'node:net';
 import test from 'node:test';
+import { Worker } from 'node:worker_threads';
+import { startMockCdpServer } from './helpers/mock-cdp.mjs';
 import { buildThemeCss, loadThemeAssets } from '../src/assets.js';
 import { buildInjectScript } from '../src/cdp.js';
 import {
@@ -162,6 +164,102 @@ test('安装先校验宿主配置和目标链接，编译失败时保留部署�
   assert.equal(readFileSync(paths.configFile, 'utf8'), '{}');
 });
 
+test('正式 Sidecar 使用部署副本，显式热读才随开发目录变化，仓库移走后可回退', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dxl-deploy-'));
+  const rootDir = join(home, 'repo');
+  const env = isolatedHomeEnv(home);
+  const paths = getPluginPaths({ home, env });
+  const server = await startMockCdpServer();
+  t.after(async () => {
+    await server.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  for (const name of ['package.json', 'src', 'assets']) {
+    fs.cpSync(new URL(name, ROOT), join(rootDir, name), { recursive: true });
+  }
+  const css = join(rootDir, 'src', 'theme.css');
+  fs.appendFileSync(css, '\n.dxl-deployed { color: red; }');
+  const i18nOverride = join(rootDir, 'extra.json');
+  writeFileSync(i18nOverride, JSON.stringify({ 'New Conversation': '独立词典副本' }));
+  await installPlugin({ rootDir, home, env, i18nOverride, patchLaunch: false, port: server.port, logger: { log() {} } });
+  const settings = JSON.parse(readFileSync(paths.settingsFile, 'utf8'));
+  assert.equal(readFileSync(settings.i18nOverride, 'utf8'), readFileSync(i18nOverride, 'utf8'));
+  const cache = JSON.parse(readFileSync(paths.payloadCacheFile, 'utf8'));
+  assert.equal(JSON.parse(cache.fingerprint).resolvedRoot, paths.pluginDir);
+  writeFileSync(i18nOverride, '{}');
+  const page = server.addPage({ id: 'deploy' });
+  const run = async (live = '') => {
+    page.evaluations.length = 0;
+    const worker = new Worker(`
+      const { parentPort, workerData } = require('node:worker_threads');
+      import(workerData).then(() => parentPort.once('message', () => process.emit('SIGTERM')));
+    `, {
+      eval: true, workerData: pathToFileURL(paths.sidecarEntryFile).href,
+      env: { ...env, DXL_DEV_LIVE_REPO: live, ANTIGRAVITY_EXECUTABLE_DATA_DIR: paths.dataDir,
+        ANTIGRAVITY_SIDECAR_WEB_PORT: '' },
+    });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!page.evaluations.some((s) => s.includes('dxl-deployed')) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(page.evaluations.some((s) => s.includes('dxl-deployed')));
+      assert.ok(page.evaluations.some((s) => s.includes('独立词典副本')));
+      return page.evaluations.some((s) => s.includes('dxl-development'));
+    } finally {
+      const exit = once(worker, 'exit', { signal: AbortSignal.timeout(5000) });
+      worker.postMessage('stop');
+      await exit.finally(() => worker.terminate());
+    }
+  };
+  fs.appendFileSync(css, '\n.dxl-development { color: blue; }');
+  assert.equal(await run(), false);
+  assert.equal(await run('1'), true);
+  fs.renameSync(rootDir, join(home, 'moved'));
+  assert.equal(await run(), false);
+  assert.equal(await run('1'), false);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(paths.dataDir).mode & 0o777, 0o700);
+    for (const file of [paths.configFile, paths.settingsFile, paths.statusFile, paths.payloadCacheFile]) {
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600, file);
+    }
+  }
+});
+
+test('部署前拒绝非普通源文件、目标子目录链接和目标文件链接', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dxl-link-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const paths = getPluginPaths({ home, env: {} });
+  const rootDir = join(home, 'repo');
+  const install = (rootDir) => installPlugin({ rootDir, home, env: {}, patchLaunch: false, logger: { log() {} } });
+  mkdirSync(join(rootDir, 'src', 'assets.js'), { recursive: true });
+  await assert.rejects(install(rootDir), /普通文件/);
+  const outside = join(home, 'outside');
+  const assets = join(paths.pluginDir, 'assets');
+  mkdirSync(outside);
+  mkdirSync(assets, { recursive: true });
+  const link = join(assets, 'characters');
+  fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(install(ROOT), /符号链接/);
+  assert.deepEqual(fs.readdirSync(outside), []);
+  assert.equal(existsSync(paths.dataDir), false);
+  fs.unlinkSync(link);
+  const kind = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.rmdirSync(join(rootDir, 'src', 'assets.js'));
+  fs.symlinkSync(outside, join(rootDir, 'src', 'assets.js'), kind);
+  await assert.rejects(install(rootDir), /符号链接/);
+  fs.symlinkSync(outside, paths.manifestFile, kind);
+  await assert.rejects(install(ROOT), /符号链接/);
+  fs.unlinkSync(paths.manifestFile);
+  if (process.platform !== 'win32') {
+    const file = join(outside, 'keep');
+    writeFileSync(file, 'keep');
+    fs.symlinkSync(file, paths.manifestFile);
+    await assert.rejects(install(ROOT), /符号链接/);
+    assert.equal(readFileSync(file, 'utf8'), 'keep');
+  }
+});
+
 /** 构造最小可用的 MS-SHLLINK (.lnk) 二进制测试样本（含 Unicode LinkInfo 与 args） */
 function createSyntheticLnk({ target, args = '', icon = '' }) {
   const header = Buffer.alloc(76);
@@ -198,6 +296,9 @@ test('launch 快捷方式解析、参数合并/剥离与 Windows/Linux 自愈可
   assert.deepEqual(hasDebugFlags('--foo "--remote-debugging-port=0"'), {
     hasPort: true,
     hasAddress: false,
+    configured: false,
+    fixedPort: false,
+    conflict: false,
   });
   const merged = mergeDebugArguments('--profile-directory=Default -- workspace');
   assert.equal(merged.args, '--profile-directory=Default --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 -- workspace');
@@ -299,6 +400,75 @@ test('launch 快捷方式解析、参数合并/剥离与 Windows/Linux 自愈可
   }
 });
 
+test('冲突调试参数不改写 Windows、Linux 或 agy-switch，也不误报就绪', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dxl-conflict-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const options = { home, env: {}, stateFile: join(home, 'state.json'), platform: 'win32' };
+  const shortcut = join(home, 'Desktop', 'Antigravity.lnk');
+  const config = getAgySwitchConfigPath(options);
+  mkdirSync(join(home, 'Desktop'));
+  mkdirSync(join(home, '.antigravity_tools'));
+  for (const args of [
+    [DEBUG_PORT_FLAG, '--remote-debugging-address=0.0.0.0'],
+    [DEBUG_PORT_FLAG, '--remote-debugging-port=9222'],
+    [DEBUG_ADDRESS_FLAG, '--remote-debugging-address='],
+    ['--remote-debugging-address', '0.0.0.0'],
+    ['--remote-debugging-port=65536'],
+    ['--remote-debugging-port='],
+  ]) {
+    const text = args.join(' ');
+    const desktop = '[Desktop Entry]\nExec=antigravity ' + text + ' %U\n';
+    assert.equal(mergeDesktopEntry(desktop), desktop);
+    assert.equal(mergeDebugArguments(text).conflict, true);
+    const original = JSON.stringify({ antigravity_args: args });
+    writeFileSync(config, original);
+    writeFileSync(shortcut, createSyntheticLnk({ target: 'Antigravity.exe', args: text }));
+    let writes = 0;
+    const result = await ensureDesktopLaunchConfig({ ...options, execPowerShell: async () => { writes++; } });
+    assert.equal(writes, 0);
+    assert.equal(result.repaired, false);
+    for (const status of [result, inspectDesktopLaunch(options)]) {
+      assert.equal(status.conflict, true);
+      assert.equal(status.configured, false);
+      assert.equal(status.agySwitch.conflict, true);
+      assert.equal(status.agySwitch.configured, false);
+    }
+    assert.equal(readFileSync(config, 'utf8'), original);
+    assert.equal(existsSync(options.stateFile), false);
+  }
+});
+
+test('撤销记录原子替换失败时保留原文件，禁止先写快捷方式或 agy-switch', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dxl-undo-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const stateFile = join(home, 'launch-state.json');
+  const config = getAgySwitchConfigPath({ home, env: {} });
+  mkdirSync(join(home, '.antigravity_tools'));
+  mkdirSync(join(home, 'Desktop'));
+  writeFileSync(config, '{}');
+  writeFileSync(stateFile, '{"keep":true}');
+  writeFileSync(join(home, 'Desktop', 'Antigravity.lnk'), createSyntheticLnk({ target: 'Antigravity.exe' }));
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === stateFile) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return rename(from, to);
+  };
+  syncBuiltinESMExports();
+  let writes = 0;
+  try {
+    const options = { home, env: {}, stateFile, platform: 'win32', execPowerShell: async () => { writes++; } };
+    await assert.rejects(ensureDesktopLaunchConfig({ ...options, patchAgySwitch: false }), /busy/);
+    await assert.rejects(ensureAgySwitchLaunchConfig(options), /busy/);
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+  }
+  assert.equal(writes, 0);
+  assert.equal(readFileSync(stateFile, 'utf8'), '{"keep":true}');
+  assert.equal(readFileSync(config, 'utf8'), '{}');
+  assert.equal(fs.readdirSync(home).some((name) => name.endsWith('.tmp')), false);
+});
+
 test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并验证 Sidecar Web UI 与退出', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dxl-plugin-test-'));
   const home = join(dir, 'home');
@@ -390,7 +560,9 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
       }
       if (webPort) {
         try {
-          const res = await fetch(`http://127.0.0.1:${webPort}/api/state`);
+          const res = await fetch(`http://127.0.0.1:${webPort}/api/state`, {
+            headers: { Authorization: 'Bearer test-token-123' },
+          });
           if (res.ok) {
             stateJson = await res.json();
             break;
@@ -403,7 +575,38 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
     }
     assert.ok(webPort, 'Sidecar 应在 integration-state.json 中写入动态分配的 webPort');
     assert.ok(stateJson, 'Sidecar 回退控制面板服务应成功响应 /api/state');
-    assert.equal(stateJson.settings.avatar, true);
+    assert.deepEqual(stateJson.settings, { avatar: true, shift: true, i18n: true, snow: true });
+    assert.doesNotMatch(JSON.stringify(stateJson), /repoRoot|i18nOverride|DevToolsActivePort|stack|webPort/);
+    const base = `http://127.0.0.1:${webPort}`;
+    const headers = { 'Content-Type': 'application/json', 'X-DXL-Token': 'test-token-123' };
+    for (const path of ['/api/state', '/api/state?token=test-token-123']) {
+      const denied = await fetch(base + path);
+      assert.equal(denied.status, 401);
+      assert.equal(denied.headers.get('cache-control'), 'no-store');
+      assert.equal(denied.headers.get('referrer-policy'), 'no-referrer');
+      assert.equal(denied.headers.get('x-content-type-options'), 'nosniff');
+    }
+    assert.equal((await fetch(base + '/api/state', { headers })).status, 200);
+    assert.equal((await fetch(base + '/api/state', { headers: { Authorization: 'Bearer wrong' } })).status, 401);
+    assert.equal((await fetch(base + '/api/reinject?token=test-token-123', { method: 'POST' })).status, 401);
+    assert.match((await fetch(base)).headers.get('content-security-policy'), /default-src 'none'/);
+    // fetch 可能自行重写 Host，使用原生 HTTP 发送指定值。
+    const hostStatus = (host) => new Promise((resolve, reject) => {
+      request(base + '/api/state', { setHost: false, headers: host ? { ...headers, Host: host } : headers }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      }).on('error', reject).end();
+    });
+    assert.equal(await hostStatus('evil.example'), 403);
+    assert.equal(await hostStatus(), 403);
+    assert.equal(await hostStatus('localhost:0'), 403);
+    assert.equal(await hostStatus(`localhost:${webPort}`), 200);
+    for (const origin of ['https://evil.example', `http://localhost:${webPort}`, 'null']) {
+      const res = await fetch(base + '/api/settings', {
+        method: 'POST', headers: { ...headers, Origin: origin }, body: '{"avatar":false}',
+      });
+      assert.equal(res.status, 403);
+    }
     assert.equal(existsSync(paths.sidecarPidFile), true, 'Sidecar 应写入独立的 .sidecar.pid');
 
     const unauthPost = await fetch(`http://127.0.0.1:${webPort}/api/settings`, {
@@ -415,7 +618,7 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
 
     const authPost = await fetch(`http://127.0.0.1:${webPort}/api/settings`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'test-token-123' },
+      headers: { ...headers, Origin: base },
       body: JSON.stringify({ avatar: false }),
     });
     assert.equal(authPost.status, 200);
@@ -425,14 +628,14 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
     // 验证畸形 JSON 返回 400、超限 body 返回 413
     const badJsonPost = await fetch(`http://127.0.0.1:${webPort}/api/settings`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'test-token-123' },
+      headers,
       body: '{invalid-json',
     });
     assert.equal(badJsonPost.status, 400);
 
     const bigPost = await fetch(`http://127.0.0.1:${webPort}/api/settings`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'test-token-123' },
+      headers,
       body: JSON.stringify({ pad: 'a'.repeat(17000) }),
     });
     assert.equal(bigPost.status, 413);
@@ -543,7 +746,7 @@ test('回归测试：uninstallPlugin 先停进程再删目录、过期状态修�
     const preservedState = JSON.parse(readFileSync(stateFile, 'utf8'));
     assert.ok(preservedState.windowsShortcuts[lnkPath], '失败时应保留追踪记录以便后续重试撤回');
 
-    // 4. getPluginStatus 修正残留 active 状态，uninstallPlugin 能停止存活中的 Sidecar 进程后再删目录
+    // 4. 修正残留 active 状态，卸载时不得误杀 PID 被复用的无关 Node 进程
     const silentLogger = { log: () => {}, warn: () => {}, error: () => {} };
     await installPlugin({
       rootDir: ROOT,
@@ -564,8 +767,8 @@ test('回归测试：uninstallPlugin 先停进程再删目录、过期状态修�
     writeFileSync(paths.pidFile, `${dummySidecar.pid}\n`, 'utf8');
     writeFileSync(paths.statusFile, JSON.stringify({ state: 'active', attachedCount: 1 }), 'utf8');
     const liveStatus = getPluginStatus({ home, platform: 'win32', env: { USERPROFILE: home } });
-    assert.equal(liveStatus.running, true);
-    assert.equal(liveStatus.integration.state, 'active');
+    assert.equal(liveStatus.running, false);
+    assert.equal(liveStatus.integration.state, 'stopped');
 
     const unRes = await uninstallPlugin({
       home,
@@ -574,10 +777,10 @@ test('回归测试：uninstallPlugin 先停进程再删目录、过期状态修�
       portFile: join(dir, 'missing-port'),
       logger: silentLogger,
     });
-    await waitForExit(dummySidecar);
+    assert.equal(isProcessAlive(dummySidecar.pid), true);
     assert.equal(unRes.removedPluginDir, true);
     assert.equal(existsSync(paths.pluginDir), false);
-    assert.equal(existsSync(paths.pidFile), false);
+    assert.equal(readFileSync(paths.pidFile, 'utf8').trim(), String(dummySidecar.pid));
   } finally {
     if (dummySidecar && dummySidecar.exitCode === null) {
       try {
@@ -596,7 +799,7 @@ test('回归测试：launch 解析边界、Sidecar 空 token 保护/端口冲突
 
   // 2. tokenizeArgs / hasDebugFlags / mergeDebugArguments 支持转义引号与单引号带空格参数
   const quotedArgs = `--label="a \\"b\\" c" --dir='C:\\My Data\\dir' --remote-debugging-port=0`;
-  assert.deepEqual(hasDebugFlags(quotedArgs), { hasPort: true, hasAddress: false });
+  assert.equal(hasDebugFlags(quotedArgs).hasPort, true);
   const completedArgs = mergeDebugArguments(quotedArgs);
   assert.deepEqual(completedArgs.added, [DEBUG_ADDRESS_FLAG]);
   assert.equal(
@@ -700,7 +903,7 @@ test('回归测试：launch 解析边界、Sidecar 空 token 保护/端口冲突
     }
     assert.ok(dynPort);
     const getStateRes = await fetch(`http://127.0.0.1:${dynPort}/api/state`);
-    assert.equal(getStateRes.status, 200);
+    assert.equal(getStateRes.status, 401);
     const noTokenPost = await fetch(`http://127.0.0.1:${dynPort}/api/reinject`, { method: 'POST', body: '{}' });
     assert.equal(noTokenPost.status, 401, '空 UI_TOKEN 时也应生成临时 token 保护写接口');
     sidecarEmptyToken.kill('SIGTERM');
@@ -819,6 +1022,11 @@ test('agy-switch gui_config.json 参数探测、合并、损坏防护、ABV_DATA
     );
     assert.equal(inspectAgySwitchLaunch({ home, env }).configured, false);
 
+    const skipped = await ensureDesktopLaunchConfig({ home, env, stateFile, platform: 'darwin', patchAgySwitch: false });
+    assert.equal(skipped.repaired, false);
+    assert.equal(JSON.parse(readFileSync(cfgPath, 'utf8')).antigravity_args, null);
+    assert.equal(existsSync(stateFile), false);
+
     const fixNull = await ensureAgySwitchLaunchConfig({ home, env, stateFile });
     assert.equal(fixNull.detected, true);
     assert.equal(fixNull.configured, true);
@@ -858,6 +1066,9 @@ test('agy-switch gui_config.json 参数探测、合并、损坏防护、ABV_DATA
     writeFileSync(cfgPath, JSON.stringify({ antigravity_args: ['--remote-debugging-port=9222'] }), 'utf8');
     const partialRes = await ensureAgySwitchLaunchConfig({ home, env, stateFile });
     assert.deepEqual(partialRes.added, [DEBUG_ADDRESS_FLAG]);
+    assert.equal(partialRes.fixedPort, true);
+    assert.equal(partialRes.configured, false);
+    assert.equal(inspectAgySwitchLaunch({ home, env }).fixedPort, true);
     assert.deepEqual(JSON.parse(readFileSync(cfgPath, 'utf8')).antigravity_args, [
       '--remote-debugging-port=9222',
       DEBUG_ADDRESS_FLAG,
@@ -916,6 +1127,64 @@ test('agy-switch gui_config.json 参数探测、合并、损坏防护、ABV_DATA
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('关闭入口改造后，Sidecar 从损坏配置冷启动、恢复注入和强制自检均不改写入口', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dxl-no-patch-'));
+  const env = isolatedHomeEnv(home);
+  const paths = getPluginPaths({ home, env });
+  let child;
+  t.after(async () => {
+    if (child && child.exitCode === null) {
+      child.kill('SIGTERM');
+      await waitForExit(child);
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+  const config = getAgySwitchConfigPath({ home, env });
+  const shortcut = join(home, 'Desktop', 'Antigravity.lnk');
+  mkdirSync(join(home, '.antigravity_tools'));
+  mkdirSync(join(home, 'Desktop'));
+  const original = createSyntheticLnk({ target: 'Antigravity.exe' });
+  writeFileSync(shortcut, original);
+  writeFileSync(config, '{}');
+  await installPlugin({
+    home, env, platform: 'win32', rootDir: ROOT, patchLaunch: false, logger: { log() {} },
+    execPowerShell: async () => assert.fail('不应改写快捷方式'),
+  });
+  assert.equal(readFileSync(config, 'utf8'), '{}');
+  const enabled = readFileSync(paths.configFile, 'utf8');
+  writeFileSync(paths.configFile, '{');
+  child = spawn(process.execPath, [paths.sidecarEntryFile], {
+    cwd: paths.sidecarDir,
+    env: { ...env, ANTIGRAVITY_SIDECAR_WEB_PORT: '0', ANTIGRAVITY_SIDECAR_UI_TOKEN: 'opt-out' },
+    stdio: 'ignore',
+  });
+  const waitUntil = async (predicate) => {
+    const deadline = Date.now() + 5000;
+    while (!predicate()) {
+      assert.equal(child.exitCode, null);
+      assert.ok(Date.now() < deadline, '等待 Sidecar 状态超时');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  const status = () => JSON.parse(readFileSync(paths.statusFile, 'utf8'));
+  await waitUntil(() => existsSync(paths.statusFile) && status().webPort);
+  assert.equal(status().state, 'unknown');
+  assert.equal(existsSync(paths.pidFile), false);
+  const base = 'http://127.0.0.1:' + status().webPort;
+  const repair = () => fetch(base + '/api/repair-launch', {
+    method: 'POST', headers: { Authorization: 'Bearer opt-out' },
+  });
+  assert.equal((await repair()).status, 403);
+  writeFileSync(paths.configFile, enabled);
+  await waitUntil(() => existsSync(paths.pidFile) && status().state !== 'unknown');
+  assert.equal((await repair()).status, 200);
+  writeFileSync(config, '{"language":"zh"}');
+  await new Promise((r) => setTimeout(r, 450));
+  assert.equal(readFileSync(config, 'utf8'), '{"language":"zh"}');
+  assert.deepEqual(readFileSync(shortcut), original);
+  assert.equal(existsSync(paths.launchStateFile), false);
 });
 
 test('Sidecar 冷却期复用扫描，定向修复延迟创建及覆盖的 agy-switch 配置，卸载时精准还原', async () => {
@@ -1004,7 +1273,7 @@ test('Sidecar 冷却期复用扫描，定向修复延迟创建及覆盖的 agy-s
     const post = async (path, body = {}) => {
       const res = await fetch(base + path, {
         method: 'POST',
-        headers: { 'x-sidecar-token': 'e2e-token', 'content-type': 'application/json' },
+        headers: { 'X-DXL-Token': 'e2e-token', 'content-type': 'application/json' },
         body: JSON.stringify(body),
       });
       assert.equal(res.status, 200);
@@ -1037,10 +1306,38 @@ test('Sidecar 冷却期复用扫描，定向修复延迟创建及覆盖的 agy-s
         language, antigravity_args: [DEBUG_PORT_FLAG, DEBUG_ADDRESS_FLAG],
       });
     }
-    const { status } = await (await fetch(base + '/api/state')).json();
+    const { status } = await (await fetch(base + '/api/state', { headers: { 'X-DXL-Token': 'e2e-token' } })).json();
     assert.equal(status.agySwitchDetected, true);
     assert.equal(status.agySwitchConfigured, true);
     assert.equal(readFileSync(scanLog, 'utf8'), 'ensure\nensure\nensure\n');
+
+    const settingsBefore = readFileSync(paths.settingsFile, 'utf8');
+    writeFileSync(paths.configFile, '{"plugins":');
+    const stoppedByConfig = Date.now() + 4000;
+    while (Date.now() < stoppedByConfig && JSON.parse(readFileSync(paths.statusFile, 'utf8')).state !== 'unknown') {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(JSON.parse(readFileSync(paths.statusFile, 'utf8')).state, 'unknown');
+    assert.equal(getPluginStatus({ home, env: isolatedEnv }).enabled, false);
+    assert.equal(existsSync(paths.pidFile), false, '配置损坏应停止注入 watcher');
+    for (const path of ['settings', 'repair-launch', 'reinject']) {
+      const res = await fetch(base + '/api/' + path, {
+        method: 'POST', headers: { 'X-DXL-Token': 'e2e-token' }, body: '{"avatar":true}',
+      });
+      assert.equal(res.status, 403);
+    }
+    assert.equal(readFileSync(paths.settingsFile, 'utf8'), settingsBefore);
+    writeFileSync(cfgPath, '{"antigravity_args":null}');
+    await new Promise((r) => setTimeout(r, 450));
+    assert.equal(readFileSync(cfgPath, 'utf8'), '{"antigravity_args":null}');
+    assert.equal(readFileSync(scanLog, 'utf8'), 'ensure\nensure\nensure\n');
+    writeFileSync(paths.configFile, JSON.stringify({ plugins: { [PLUGIN_ID]: { enabled: true } } }));
+    const recoveryDeadline = Date.now() + 4000;
+    while (Date.now() < recoveryDeadline && !inspectAgySwitchLaunch({ home, env: isolatedEnv }).configured) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(inspectAgySwitchLaunch({ home, env: isolatedEnv }).configured, true);
+    assert.equal(existsSync(paths.pidFile), true);
 
     sidecarChild.kill('SIGTERM');
     await new Promise((r) => sidecarChild.once('exit', r));
@@ -1143,7 +1440,8 @@ test('审计回归：uninstallPlugin 先停 Sidecar 再撤回快捷方式，且�
     const paths = getPluginPaths({ home, env: isolatedEnv });
 
     // 启动一个长驻子进程冒充 Sidecar，并检查在调用 removeDesktopLaunchConfig（execPowerShell）之前它已经被停止
-    sidecarChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+    writeFileSync(paths.sidecarEntryFile, 'setInterval(() => {}, 1000);');
+    sidecarChild = spawn(process.execPath, [paths.sidecarEntryFile], { stdio: 'ignore' });
     writeFileSync(paths.sidecarPidFile, `${sidecarChild.pid}\n`, 'utf8');
     const fakeLnkPath = join(dir, 'Antigravity.lnk');
     writeFileSync(
