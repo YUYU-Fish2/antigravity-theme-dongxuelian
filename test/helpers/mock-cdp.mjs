@@ -151,6 +151,8 @@ export async function startMockCdpServer({ onEvaluate } = {}) {
         return;
       }
       if (method === 'Page.enable') {
+        pageState.enabledSockets.add(socket);
+        socket.once('close', () => pageState.enabledSockets.delete(socket));
         reply({});
         return;
       }
@@ -169,7 +171,14 @@ export async function startMockCdpServer({ onEvaluate } = {}) {
         pageState.evaluations.push(params.expression || '');
         try {
           const value = onEvaluate ? onEvaluate(pageState, params.expression) : { ok: true };
-          reply({ result: { type: typeof value, value } });
+          if (params.awaitPromise && value?.then) {
+            value.then(
+              (result) => reply({ result: { type: typeof result, value: result } }),
+              (err) => replyError(-32000, err.message),
+            );
+          } else {
+            reply({ result: { type: typeof value, value } });
+          }
         } catch (err) {
           reply({
             exceptionDetails: {
@@ -255,6 +264,11 @@ export async function startMockCdpServer({ onEvaluate } = {}) {
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;
 
+  const sendTarget = (method, { id, type, title, url }) => {
+    const event = JSON.stringify({ method, params: { targetInfo: { targetId: id, type, title, url } } });
+    for (const socket of browserSockets) sendWsText(socket, event);
+  };
+
   const addPage = ({ id, title = `Antigravity (${id})`, url = `https://127.0.0.1:${port}/c/${id}`, type = 'page' }) => {
     const state = {
       id,
@@ -264,22 +278,19 @@ export async function startMockCdpServer({ onEvaluate } = {}) {
       commands: [],
       evaluations: [],
       docScripts: new Map(),
+      enabledSockets: new Set(),
+      navigate(nextUrl) {
+        state.url = nextUrl;
+        sendTarget('Target.targetInfoChanged', state);
+      },
+      fireLoad() {
+        for (const socket of state.enabledSockets) {
+          sendWsText(socket, JSON.stringify({ method: 'Page.loadEventFired', params: {} }));
+        }
+      },
     };
     pages.set(id, state);
-    const eventText = JSON.stringify({
-      method: 'Target.targetCreated',
-      params: {
-        targetInfo: {
-          targetId: state.id,
-          type: state.type,
-          title: state.title,
-          url: state.url,
-        },
-      },
-    });
-    for (const sock of browserSockets) {
-      sendWsText(sock, eventText);
-    }
+    sendTarget('Target.targetCreated', state);
     return state;
   };
 

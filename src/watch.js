@@ -31,6 +31,8 @@ import {
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_I18N_PATH = 'assets/i18n/zh-CN.json';
 const DEFAULT_OVERRIDE_PATH = 'user/i18n.override.json';
+const THEME_PRESENT_EXPRESSION =
+  "typeof window.__dxlCleanup === 'function' && !!document.getElementById('dxl-antigravity-theme')?.getAttribute('data-dxl-css-sig')";
 const ROLLBACK_FAST_EXPRESSION =
   "(() => { const s = document.getElementById('dxl-antigravity-theme'); if (!s || s.getAttribute('data-dxl-css-sig') || s.getAttribute('data-dxl-fast') !== 'true') return false; if (typeof window === 'object' && window && window.__dxlEnterTimer) { try { clearTimeout(window.__dxlEnterTimer); } catch {} delete window.__dxlEnterTimer; } s.remove(); const h = document.documentElement; if (h) { h.removeAttribute('data-dxl-theme'); h.removeAttribute('data-dxl-shift'); h.removeAttribute('data-dxl-snow'); h.removeAttribute('data-dxl-entering'); h.removeAttribute('data-dxl-entered'); } return true; })()";
 
@@ -564,7 +566,8 @@ export async function startWatch(options = {}) {
   let initialPayload = payloadCacheFile ? null : await compilePayload();
   let payloadVersion = 0;
   const attached = new Map();
-  const pendingPageIds = new Set();
+  const pendingPages = new Map();
+  const candidateTargets = new Map();
   let stopped = false;
   let browserSession = null;
   let browserEndpointKey = null;
@@ -687,6 +690,12 @@ export async function startWatch(options = {}) {
 
   let syncNow;
 
+  // targetId 和预注册 identifier 都不能证明当前文档已注入。挂载期间的导航也要在下一轮复核。
+  const checkDocument = (entry) => {
+    entry.needsCheck = true;
+    void syncNow();
+  };
+
   const ensureBrowserDiscovery = async (targetPort, browserWsPath) => {
     const endpointKey = `${targetPort}${browserWsPath}`;
     if (stopped || (browserSession && !browserSession.closed && browserEndpointKey === endpointKey)) {
@@ -702,22 +711,35 @@ export async function startWatch(options = {}) {
     const bindAndDiscover = async (wsUrl) => {
       const session = new CdpSession(wsUrl, { WebSocketImpl, timeoutMs });
       let discoveryReady = false;
-      const onTargetUpdate = (detail) => {
+      const onTargetUpdate = (detail, created = false) => {
         if (stopped) return;
         const info = detail?.targetInfo;
         if (!info?.targetId) return;
         const existing = attached.get(info.targetId);
         if (info.type !== 'page' || !isAntigravityAppUrl(info.url)) {
-          pendingPageIds.delete(info.targetId);
+          candidateTargets.delete(info.targetId);
+          pendingPages.delete(info.targetId);
           if (existing) return detach(info.targetId, existing);
           return;
         }
-        if (!existing || existing.docScriptFailed) void syncNow();
+        const previous = candidateTargets.get(info.targetId);
+        candidateTargets.set(info.targetId, info);
+        // 连接和关闭调试会话本身也会触发状态变化，避免在被拒绝的开发页上循环挂载。
+        if (!existing && previous?.url === info.url && previous.attached !== info.attached) return;
+        const pending = pendingPages.get(info.targetId);
+        if (created && pending) return;
+        if (existing || pending) checkDocument(existing || pending);
+        else {
+          pageRetryAttempt = 0;
+          void syncNow();
+        }
       };
-      session.on('Target.targetCreated', onTargetUpdate);
+      session.on('Target.targetCreated', (detail) => onTargetUpdate(detail, true));
       session.on('Target.targetInfoChanged', onTargetUpdate);
       session.on('Target.targetDestroyed', (detail) => {
         const targetId = detail?.targetId;
+        candidateTargets.delete(targetId);
+        pendingPages.delete(targetId);
         const entry = targetId ? attached.get(targetId) : null;
         if (entry) {
           attached.delete(targetId);
@@ -725,6 +747,7 @@ export async function startWatch(options = {}) {
         }
       });
       session.on('close', () => {
+        candidateTargets.clear();
         if (browserSession === session) {
           browserSession = null;
           browserEndpointKey = null;
@@ -787,12 +810,22 @@ export async function startWatch(options = {}) {
 
       const discovery = ensureBrowserDiscovery(targetPort, browserWsPath).catch(() => {});
       const needDocRetry = [];
+      const checks = [];
       for (const [pageId, entry] of attached.entries()) {
-        if (entry.docScriptFailed && !entry.session.closed) {
-          needDocRetry.push([pageId, entry]);
-        }
+        if (entry.session.closed) continue;
+        if (entry.docScriptFailed) needDocRetry.push([pageId, entry]);
+        else if (entry.needsCheck) checks.push([pageId, entry]);
+        entry.needsCheck = false;
       }
+      await mapWithConcurrency(checks, 4, async ([pageId, entry]) => {
+        const present = await entry.session.evaluate(THEME_PRESENT_EXPRESSION).catch(() => false);
+        if (!present && attached.get(pageId) === entry) needDocRetry.push([pageId, entry]);
+      });
       const unattached = pages.filter((page) => !attached.has(page.id));
+      // 导航通知有时先于 /json/list 更新，等候选地址真正出现后再用已校验的 WS 地址挂载。
+      let hadPageFailure = Array.from(candidateTargets.keys()).some(
+        (id) => !attached.has(id) && !pages.some((page) => page.id === id),
+      );
       if (!stopped && (unattached.length > 0 || needDocRetry.length > 0)) {
         let fastScript = '';
         let fastFingerprint;
@@ -841,7 +874,6 @@ export async function startWatch(options = {}) {
 
         const escapedFastScript = fastScript ? JSON.stringify(fastScript) : '';
         const versionAtInject = payloadVersion;
-        let hadPageFailure = false;
         let activeRegisters = 0;
         const registerWaiters = [];
         const scheduleRegister = (task) => new Promise((resolveReg, rejectReg) => {
@@ -860,11 +892,22 @@ export async function startWatch(options = {}) {
           else registerWaiters.push(run);
         });
         await mapWithConcurrency(unattached, 4, async (page) => {
-          if (stopped || attached.has(page.id) || pendingPageIds.has(page.id)) {
+          if (stopped || attached.has(page.id) || pendingPages.has(page.id)) {
             return;
           }
-          pendingPageIds.add(page.id);
           const session = new CdpSession(page.webSocketDebuggerUrl, { WebSocketImpl, timeoutMs });
+          const entry = {
+            session,
+            scriptId: null,
+            registerPromise: null,
+            docScriptFailed: false,
+            needsCheck: false,
+            title: page.title || '',
+            payloadVersion: versionAtInject,
+          };
+          pendingPages.set(page.id, entry);
+          const current = () => !stopped && !session.closed &&
+            (pendingPages.get(page.id) === entry || attached.get(page.id) === entry);
           let fastAppliedOnPage = false;
           const rollbackFastIfOwned = async () => {
             if (!fastAppliedOnPage) return;
@@ -873,16 +916,13 @@ export async function startWatch(options = {}) {
           };
           try {
             await session.connect();
-            if (stopped || session.closed) {
+            if (!current()) {
               if (!stopped) hadPageFailure = true;
               await session.close().catch(() => {});
               return;
             }
-            let registeredEntry = null;
             session.on('close', () => {
-              const removed = registeredEntry && attached.get(page.id) === registeredEntry
-                ? attached.delete(page.id)
-                : false;
+              const removed = attached.get(page.id) === entry && attached.delete(page.id);
               // 与失败重试退避定时器分离，避免同轮其他页面挂载成功清掉已挂载页的断连补挂
               if (removed && !stopped && !detachRetryTimer) {
                 detachRetryTimer = setTimeout(() => {
@@ -897,6 +937,7 @@ export async function startWatch(options = {}) {
                 : session.evaluate(fastScript);
               const fastRes = await runFast.catch(() => null);
               if (fastRes?.injected === false) {
+                if (fastRes.skipped === 'non-antigravity-host') hadPageFailure = true;
                 await session.close().catch(() => {});
                 return;
               }
@@ -910,23 +951,32 @@ export async function startWatch(options = {}) {
                 return;
               }
             }
+            // 同 URL reload 未必有 Target 事件。先订阅再注入，覆盖异步预注册尚未完成的窗口。
+            const onLoad = () => {
+              if (current()) checkDocument(entry);
+            };
+            session.on('Page.domContentEventFired', onLoad);
+            session.on('Page.loadEventFired', onLoad);
+            void session.send('Page.enable').catch((err) => {
+              if (current()) logger.warn(`[冬雪莲] 监听页面加载失败（${page.id}）：${err.message}`);
+            });
             const full = await getFullPayload();
-            if (stopped || session.closed || !pendingPageIds.has(page.id)) {
+            if (!current()) {
               if (!stopped && session.closed) hadPageFailure = true;
               await rollbackFastIfOwned();
               await session.close().catch(() => {});
               return;
             }
-            const { skipped, scriptId, registerPromise } = await injectPageSession(session, full.script, {
+            const { skipped, evalResult, registerPromise } = await injectPageSession(session, full.script, {
               pageLabel: page.title || page.id,
               logger,
               deferNewDocument: true,
               escapedScript: full.escapedScript,
               scheduleRegister,
-              canRegister: () => !stopped && (registeredEntry
-                ? attached.get(page.id) === registeredEntry : pendingPageIds.has(page.id)),
+              canRegister: current,
             });
-            if (skipped || !pendingPageIds.has(page.id)) {
+            if (skipped || !pendingPages.has(page.id)) {
+              if (evalResult?.skipped === 'non-antigravity-host') hadPageFailure = true;
               await rollbackFastIfOwned();
               await session.close().catch(() => {});
               return;
@@ -942,15 +992,6 @@ export async function startWatch(options = {}) {
               }
               return;
             }
-            const entry = {
-              session,
-              scriptId,
-              registerPromise: null,
-              docScriptFailed: false,
-              title: page.title || '',
-              payloadVersion: versionAtInject,
-            };
-            registeredEntry = entry;
             if (registerPromise) {
               entry.registerPromise = registerPromise.then((id) => {
                 entry.scriptId = id;
@@ -974,7 +1015,7 @@ export async function startWatch(options = {}) {
             await session.close().catch(() => {});
             logger.warn(`[冬雪莲] 注入页面失败（${page.id}）：${err.message}`);
           } finally {
-            pendingPageIds.delete(page.id);
+            pendingPages.delete(page.id);
           }
         });
         if (!stopped && needDocRetry.length > 0) {
@@ -983,27 +1024,33 @@ export async function startWatch(options = {}) {
             await mapWithConcurrency(needDocRetry, 4, async ([pageId, entry]) => {
               if (stopped || attached.get(pageId) !== entry || entry.session.closed) return;
               try {
-                await refreshPage(pageId, entry, fullForRetry);
-              } catch {
-                // 下次目标变化或同步时再补试
+                if (await refreshPage(pageId, entry, fullForRetry)) {
+                  logger.log(`[冬雪莲] 已恢复页面主题：${entry.title || pageId}`);
+                } else {
+                  hadPageFailure = true;
+                }
+              } catch (err) {
+                logger.warn(`[冬雪莲] 恢复页面主题失败（${pageId}）：${err.message}`);
+                await detach(pageId, entry);
+                hadPageFailure = true;
               }
             });
           }
         }
-        if (hadPageFailure && !stopped) {
-          if (pageRetryAttempt < 3 && !pageRetryTimer) {
-            const delayMs = 250 * 2 ** pageRetryAttempt;
-            pageRetryAttempt += 1;
-            pageRetryTimer = setTimeout(() => {
-              pageRetryTimer = null;
-              if (!stopped) void syncNow();
-            }, delayMs);
-          }
-        } else {
-          pageRetryAttempt = 0;
-          clearTimeout(pageRetryTimer);
-          pageRetryTimer = null;
+      }
+      if (hadPageFailure && !stopped) {
+        if (pageRetryAttempt < 3 && !pageRetryTimer) {
+          const delayMs = 250 * 2 ** pageRetryAttempt;
+          pageRetryAttempt += 1;
+          pageRetryTimer = setTimeout(() => {
+            pageRetryTimer = null;
+            if (!stopped) void syncNow();
+          }, delayMs);
         }
+      } else {
+        pageRetryAttempt = 0;
+        clearTimeout(pageRetryTimer);
+        pageRetryTimer = null;
       }
       await discovery;
       if (!stopped) {

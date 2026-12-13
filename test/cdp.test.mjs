@@ -814,6 +814,30 @@ test('document-start 未确认宿主时等待 DOM 就绪，复核后只初始化
   }
 });
 
+test('热切号 reload 的预注册脚本在 DOMContentLoaded 后仍等待迟到的宿主标识', async () => {
+  const script = buildInjectScript('body {}', { i18n: false, snow: false });
+  for (const hasBody of [false, true]) {
+    const page = createDevPage();
+    const { document, elements: { body } } = page;
+    document.readyState = 'loading';
+    if (!hasBody) document.body = null;
+    const ready = new EventTarget();
+    document.addEventListener = ready.addEventListener.bind(ready);
+    const result = page.evaluate(script);
+    document.body = body;
+    document.readyState = 'interactive';
+    ready.dispatchEvent(new Event('DOMContentLoaded'));
+    await new Promise((resolve) => setImmediate(resolve));
+    assertUntouched(page);
+    document.readyState = 'complete';
+    if (hasBody) page.window.electronNative = {};
+    else body.className = 'theme-standalone theme-light';
+    assert.equal((await result).injected, true);
+    assert.equal(typeof page.window.__dxlCleanup, 'function');
+    page.evaluate(REMOVE_EXPRESSION);
+  }
+});
+
 test('localhost 开发页不预注册、不挂载，单次注入与卸载分别统计跳过', async (t) => {
   const page = createDevPage();
   const server = await startMockCdpServer({ onEvaluate: (_, js) => page.evaluate(js) });
@@ -856,13 +880,101 @@ test('完整注入被拒绝时，立即和延迟模式均不得发送或排队�
   assert.equal(scheduleRegister.mock.callCount(), 0);
 });
 
-test('watch 外站导航与热更新跳过都撤销旧预注册并清理会话', async (t) => {
-  let changeTarget;
-  const on = CdpSession.prototype.on;
-  t.mock.method(CdpSession.prototype, 'on', function (event, handler) {
-    if (event === 'Target.targetInfoChanged') changeTarget = handler;
-    return on.call(this, event, handler);
+async function watchMainWindow(t, fetchImpl) {
+  let page = createMockAntigravityPage({ light: true });
+  const server = await startMockCdpServer({ onEvaluate: (_, js) => page.evaluate(js) });
+  const state = server.addPage({ id: 'main', url: 'http://127.0.0.1:51893/c/a' });
+  const watcher = await startWatch({
+    port: server.port, fetchImpl, pidFile: join(tmpdir(), 'dxl-switch-' + process.pid + '.pid'),
+    watchCoreAssets: false, i18n: false, snow: false, logger: { log() {}, warn() {} },
   });
+  t.after(async () => {
+    await watcher.stop();
+    await server.close();
+  });
+  const waitForTheme = () => t.waitFor(() => {
+    assert.equal(typeof page.window.__dxlCleanup, 'function');
+    assert.ok(page.document.getElementById('dxl-antigravity-theme')?.getAttribute('data-dxl-css-sig'));
+    assert.equal(watcher.getAttachedCount(), 1);
+    assert.equal(state.docScripts.size, 1);
+  });
+  await waitForTheme();
+  const replaceDocument = (url, next = createMockAntigravityPage({ light: true })) => {
+    page = next;
+    page.evaluate(`location = new URL(${JSON.stringify(url)})`);
+    return page;
+  };
+  return { state, watcher, waitForTheme, replaceDocument };
+}
+
+test('热切号经 data 过渡页返回新端口，宿主稍后就绪时自动重新挂载', async (t) => {
+  const { state, watcher, waitForTheme, replaceDocument } = await watchMainWindow(t);
+  const loading = 'data:text/html,loading';
+  replaceDocument(loading);
+  state.navigate(loading);
+  await t.waitFor(() => {
+    assert.equal(watcher.getAttachedCount(), 0);
+    assert.equal(state.docScripts.size, 0);
+  });
+  const url = 'http://127.0.0.1:51894/c/b';
+  const page = replaceDocument(url, createDevPage());
+  const before = state.evaluations.length;
+  state.navigate(url);
+  await t.waitFor(() => assert.ok(state.evaluations.length > before));
+  assertUntouched(page);
+  assert.equal(state.docScripts.size, 0);
+  page.window.electronNative = {};
+  await waitForTheme();
+});
+
+test('热切号同一 target 跨端口和路由时补注，跳到开发页后撤销预注册', async (t) => {
+  const { state, watcher, waitForTheme, replaceDocument } = await watchMainWindow(t);
+  const url = 'http://127.0.0.1:51894/c/b';
+  const page = replaceDocument(url);
+  state.navigate(url);
+  await waitForTheme();
+  assert.equal(page.elements.stage.getAttribute('data-dxl-stage'), 'conversation');
+  assert.equal(page.document.querySelectorAll('[data-dxl-avatar="true"]').length, 1);
+  const dev = replaceDocument('http://localhost:3000/', createDevPage());
+  state.navigate('http://localhost:3000/');
+  await t.waitFor(() => {
+    assert.equal(watcher.getAttachedCount(), 0);
+    assert.equal(state.docScripts.size, 0);
+  });
+  assertUntouched(dev);
+});
+
+test('热切号同 URL reload 未执行预注册脚本，无 Target 事件也能恢复主题', async (t) => {
+  const { state, waitForTheme, replaceDocument } = await watchMainWindow(t);
+  const page = replaceDocument(state.url);
+  state.fireLoad();
+  await waitForTheme();
+  const cleanup = page.window.__dxlCleanup;
+  const [id] = state.docScripts.keys();
+  const before = state.evaluations.length;
+  state.fireLoad();
+  await t.waitFor(() => assert.ok(state.evaluations.length > before));
+  assert.equal(page.window.__dxlCleanup, cleanup);
+  assert.ok(state.docScripts.has(id));
+});
+
+test('热切号从外站返回时 /json/list 仍是过渡页，后续无事件也能补挂', async (t) => {
+  let stale = false;
+  const { state, waitForTheme, replaceDocument } = await watchMainWindow(t, (url, options) => {
+    if (!stale) return fetch(url, options);
+    stale = false;
+    return Response.json([]);
+  });
+  const url = state.url;
+  state.navigate('https://example.org/login');
+  await t.waitFor(() => assert.equal(state.docScripts.size, 0));
+  replaceDocument(url);
+  stale = true;
+  state.navigate(url);
+  await waitForTheme();
+});
+
+test('watch 外站导航与热更新跳过都撤销旧预注册并清理会话', async (t) => {
   let skipped = false;
   const server = await startMockCdpServer({
     onEvaluate: () => skipped ? { injected: false, skipped: 'non-antigravity-host' } : { injected: true },
@@ -876,15 +988,17 @@ test('watch 外站导航与热更新跳过都撤销旧预注册并清理会话',
   });
   try {
     assert.equal(watcher.getAttachedCount(), 2);
-    external.url = 'https://example.org/';
-    await changeTarget({ targetInfo: { targetId: external.id, type: 'page', url: external.url } });
-    assert.equal(watcher.getAttachedCount(), 1);
+    external.navigate('https://example.org/');
+    await t.waitFor(() => {
+      assert.equal(watcher.getAttachedCount(), 1);
+      assert.equal(external.docScripts.size, 0);
+    });
     skipped = true;
     assert.equal(await watcher.reinjectNow(), 0);
     assert.equal(watcher.getAttachedCount(), 0);
     for (const state of [external, dev]) {
       assert.equal(state.docScripts.size, 0);
-      const registrations = state.commands.filter(({ method }) => method.startsWith('Page.'));
+      const registrations = state.commands.filter(({ method }) => method.endsWith('ScriptToEvaluateOnNewDocument'));
       assert.deepEqual(registrations.map(({ method }) => method), [
         'Page.addScriptToEvaluateOnNewDocument', 'Page.removeScriptToEvaluateOnNewDocument',
       ]);

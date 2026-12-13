@@ -237,10 +237,17 @@ function hostSkipReason(isCandidate) {
 }
 
 const HOST_CHECK = compactInjectJs(`const skipped = (${hostSkipReason})(${isAntigravityAppUrl});`);
-const INJECT_PREFIX = compactInjectJs(`(function inject() {
+const INJECT_PREFIX = compactInjectJs(`(function inject(attempt = 0) {
   ${HOST_CHECK}
-  if (skipped === 'non-antigravity-host' && !document.body && document.readyState === 'loading') {
-    return new Promise(done => document.addEventListener('DOMContentLoaded', done, { once: true })).then(inject);
+  // preload 和前端的宿主标识可能晚于 body 甚至 DOMContentLoaded。每次都重新校验 URL 和宿主。
+  if (skipped === 'non-antigravity-host') {
+    if (!attempt && document.readyState === 'loading') {
+      return new Promise(done => document.addEventListener('DOMContentLoaded', done, { once: true })).then(() => inject(1));
+    }
+    if (!attempt && document.readyState === 'interactive') attempt = 1;
+    if (attempt && attempt <= 4) {
+      return new Promise(done => setTimeout(done, 40 * 3 ** (attempt - 1))).then(() => inject(attempt + 1));
+    }
   }
   if (skipped) return { injected: false, skipped };`);
 
