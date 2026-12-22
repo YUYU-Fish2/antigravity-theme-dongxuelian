@@ -387,6 +387,16 @@ export function createI18nController(dict, version, restoreDomFn) {
     [/^(\d+)\s+comments?$/i, '$1 条评论'],
     [/^(\d+)\s+installed$/i, '已安装 $1 项'],
     [/^(\d+)\s+accounts?$/i, '$1 个账号'],
+    [/^(\d+)\s+apps?$/i, '$1 个应用'],
+    [/^(\d+)\s+conflicts?$/i, '$1 处冲突'],
+    [/^(\d+)\s+images?$/i, '$1 张图片'],
+    [/^(\d+)\s+items?\s+selected$/i, '已选择 $1 项'],
+    [/^(\d+)\s+plugins?$/i, '$1 个插件'],
+    [/^(\d+)\s+questions?$/i, '$1 个问题'],
+    [/^(\d+)\s+references?$/i, '$1 个引用'],
+    [/^(\d+)\s+subagents?$/i, '$1 个子 Agent'],
+    [/^(\d+)\s+text\s+resources?$/i, '$1 项文本资源'],
+    [/^(\d+(?:,\d{3})*)\s+tokens?$/i, '$1 个 Token'],
     [/^(\d+)\s+projects?$/i, '$1 个项目'],
     [/^(\d+)\s+calls?\s*·\s*([\d.]+\s*MB)$/i, '$1 次通话 · $2'],
     [/^(\d+)\s+of\s+(\d+)\s+tasks?\s+done$/i, '已完成 $1 / $2 项任务'],
@@ -404,6 +414,9 @@ export function createI18nController(dict, version, restoreDomFn) {
     [/^(\d+)\s*\/\s*(\d+)\s+rows$/i, '$1 / $2 行'],
     [/^(\d+)\s+rows$/i, '$1 行'],
     [/^(\d+)\s+lines?\s+added,\s*(\d+)\s+lines?\s+removed$/i, '新增 $1 行，删除 $2 行'],
+    [/^(\d+)\s+lines?\s+added$/i, '新增 $1 行'],
+    [/^(\d+)\s+lines?\s+removed$/i, '删除 $1 行'],
+    [/^(\d+)mo$/, '$1 个月前'],
     [/^(\d+)\s+needing\s+your\s+input$/i, '$1 项需要您输入'],
     [/^(\d+)\s+waiting\s+on\s+you$/i, '$1 项正在等待您处理'],
     [/^(\d+)\s+more$/i, '另外 $1 项'],
@@ -766,6 +779,7 @@ export function createI18nController(dict, version, restoreDomFn) {
     [/^Show\s+submitted\s*\((\d+)\)$/i, '查看已提交 ($1)'],
     [/^Show\s+more\s*\((\d+)\)$/i, '查看更多 ($1)'],
     [/^Show\s+(\d+)\s+more\.\.\.$/i, '再显示 $1 项…'],
+    [/^Show\s+(\d+)\s+more$/i, '显示其余 $1 项'],
     [/^Show\s+all\s*\((\d+)\s+hidden\)$/i, '显示全部（已隐藏 $1 项）'],
     [/^Show\s+all\s*\((\d+)\)$/i, '显示全部 ($1)'],
     [/^Show\s+in\s+Sidebar\s*\((\d+)\/(\d+)\)$/i, '在侧边栏中显示 ($1/$2)'],
@@ -1076,6 +1090,8 @@ export function createI18nController(dict, version, restoreDomFn) {
     [/^You\s+reacted\s+with\s+([^\r\n]{1,32})$/i, '您回应了 $1'],
     [/^Zoom\s+([\d.]+)%,\s*reset\s+to\s+fit$/i, '缩放 $1%，点击恢复适应窗口'],
     [/^\((\d+)\s+steps?\)$/i, '（$1 步）'],
+    [/^\((\d+)\s+subagents?\)$/i, '（$1 个子 Agent）'],
+    [/^\((\d+(?:,\d{3})*)\s+tokens?\)$/i, '（$1 个 Token）'],
     [/^All\s+tools\s+in\s+this\s+MCP\s+server\s+\(([\d,]+)\s+tokens\)\s+exceeded\s+the\s+customization\s+budget\s+and\s+were\s+excluded\s+from\s+context\.$/i, '此 MCP 服务器中的全部工具（$1 tokens）超出自定义预算，已从上下文中排除。'],
     [/^and\s+(\d+)\s+others?$/i, '以及其他 $1 人'],
     [/^Cancel\s+Questionnaire\s+and\s+Stop\s+the\s+Agent\s+\(([^)\r\n]+)\)$/i, '取消问卷并停止 Agent ($1)'],
@@ -1319,6 +1335,9 @@ export function createI18nController(dict, version, restoreDomFn) {
     }
 
     const firstUpper = trimmed[0].toUpperCase();
+    if (firstUpper === 'N' && trimmed.toLowerCase() === 'now' && contextEl?.closest?.('time')) {
+      return replaceTrimmed(raw, trimmed, '刚刚');
+    }
     if (firstUpper === 'S') {
       const sHit = matchRuleList(trimmed, S_PREFIX_RULES);
       if (sHit !== null) return replaceTrimmed(raw, trimmed, sHit);

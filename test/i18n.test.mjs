@@ -2088,3 +2088,103 @@ test('审计回归：保护区双向迁移（移出可译、移入自动还原�
   assert.equal(txtMovingIn.nodeValue, 'New Conversation');
   assert.equal(txtEditable.nodeValue, '系统设置');
 });
+
+test('Antigravity 2.42.0 专项回归：静态词条、动态文案、防误译与完整还原', () => {
+  const page = createMockAntigravityPage({ light: true });
+  const { document } = page;
+  const { dict } = loadI18nDictionary({ rootDir: ROOT });
+  const stage = document.createElement('section');
+  document.body.appendChild(stage);
+
+  const textCases = [
+    ['Scroll to Top', '返回顶部'],
+    ['10-digit pairing code', '10 位配对码'],
+    ['5-hour usage limit reached', '已达到 5 小时用量上限'],
+    ['About thinking effort', '关于思考强度'],
+    ['Add automation', '添加自动化任务'],
+    ['Pair a new device', '配对新设备'],
+    ['Creating workspace…', '正在创建工作区…'],
+    ['Conversation Link', '对话链接'],
+    ['Just now', '刚刚'],
+    ['Show 2 More', '显示其余 2 项'],
+    ['Show 1 More', '显示其余 1 项'],
+    ['Show 3 more...', '再显示 3 项…'],
+    ['  1mo\t', '  1 个月前\t'],
+    ['12mo', '12 个月前'],
+    ['2 mo ago', '2 个月前'],
+    ['1 account', '1 个账号'],
+    ['2 accounts', '2 个账号'],
+    ['1 app', '1 个应用'],
+    ['2 apps', '2 个应用'],
+    ['1 cookie', '1 个 Cookie'],
+    ['2 cookies', '2 个 Cookie'],
+    ['1 Conflict', '1 处冲突'],
+    ['2 conflicts', '2 处冲突'],
+    ['1 file changed', '1 个文件变更'],
+    ['2 files changed', '2 个文件变更'],
+    ['3 subagents', '3 个子 Agent'],
+    ['(1 subagent)', '（1 个子 Agent）'],
+    ['1 token', '1 个 Token'],
+    ['1,240 tokens', '1,240 个 Token'],
+    ['(1,240 tokens)', '（1,240 个 Token）'],
+    ['2 images', '2 张图片'],
+    ['2 items selected', '已选择 2 项'],
+    ['2 references', '2 个引用'],
+    ['2 questions', '2 个问题'],
+    ['2 text resources', '2 项文本资源'],
+    ['2 lines added', '新增 2 行'],
+    ['2 lines removed', '删除 2 行'],
+    ['2 plugins', '2 个插件'],
+    ['now', '刚刚', 'time'],
+    ['Now', '刚刚', 'time'],
+    ['now', 'now'],
+    ['Now', 'Now'],
+    ['now playing', 'now playing'],
+    ['demo', 'demo'],
+    ['1model', '1model'],
+    ['1mo-old', '1mo-old'],
+    ['12MO', '12MO'],
+    ['Show 2 More rows today', 'Show 2 More rows today'],
+    ['MCP', 'MCP'],
+    ['OAuth', 'OAuth'],
+    ['Gemini Enterprise', 'Gemini Enterprise'],
+    ['Add automation', 'Add automation', 'code'],
+    ['Show 2 More', 'Show 2 More', 'pre'],
+    ['1mo', '1mo', 'code'],
+  ];
+  const textNodes = textCases.map(([original, expected, tag = 'span']) => {
+    const element = document.createElement(tag);
+    stage.appendChild(element);
+    return { node: appendText(document, element, original), original, expected };
+  });
+  const userMessage = document.createElement('div');
+  userMessage.setAttribute('data-testid', 'user-message-content');
+  stage.appendChild(userMessage);
+  const quotedTime = document.createElement('time');
+  userMessage.appendChild(quotedTime);
+  textNodes.push({ node: appendText(document, quotedTime, 'now'), original: 'now', expected: 'now' });
+
+  const button = document.createElement('button');
+  button.setAttribute('aria-label', '  Show 2 More  ');
+  button.setAttribute('title', 'Scroll to Top');
+  stage.appendChild(button);
+  const timestamp = document.createElement('time');
+  timestamp.setAttribute('title', 'now');
+  stage.appendChild(timestamp);
+
+  page.evaluate(buildInjectScript('body {}', { i18n: true, i18nDict: dict, version: '2.42.0' }));
+  for (const { node, original, expected } of textNodes) {
+    assert.equal(node.nodeValue, expected, original);
+  }
+  assert.equal(button.getAttribute('aria-label'), '显示其余 2 项');
+  assert.equal(button.getAttribute('title'), '返回顶部');
+  assert.equal(timestamp.getAttribute('title'), '刚刚');
+
+  page.evaluate(REMOVE_EXPRESSION);
+  for (const { node, original } of textNodes) {
+    assert.equal(node.nodeValue, original, `还原 ${original}`);
+  }
+  assert.equal(button.getAttribute('aria-label'), '  Show 2 More  ');
+  assert.equal(button.getAttribute('title'), 'Scroll to Top');
+  assert.equal(timestamp.getAttribute('title'), 'now');
+});
