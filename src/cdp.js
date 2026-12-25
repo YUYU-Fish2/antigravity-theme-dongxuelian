@@ -193,7 +193,7 @@ function cleanupDxlDom(styleId, restoreDomFn) {
  */
 export function buildInjectScript(
   css,
-  { avatarDataUri = '', avatar = true, shift = true, i18n = true, i18nDict = null, snow = true, version = '0.1.0' } = {},
+  { avatarDataUri = '', avatar = true, shift = true, i18n = false, i18nDict = null, snow = true, version = '0.1.0' } = {},
 ) {
   if (typeof css !== 'string' || !css.trim()) {
     throw new Error('CSS 内容不能为空');

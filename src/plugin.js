@@ -408,7 +408,7 @@ function readSettings() {
     patchAgySwitch: s.patchLaunch !== false && s.patchAgySwitch !== false,
     avatar: s.avatar !== false,
     shift: s.shift !== false,
-    i18n: s.i18n !== false,
+    i18n: s.i18n === true,
     snow: s.snow !== false,
     i18nOverride: typeof s.i18nOverride === 'string' && s.i18nOverride.trim() ? s.i18nOverride.trim() : undefined,
     port: Number.isInteger(s.port) ? s.port : undefined,
@@ -997,7 +997,7 @@ export async function installPlugin(options = {}) {
   const logger = options.logger ?? console;
   const avatar = options.avatar !== false;
   const shift = options.shift !== false;
-  const i18n = options.i18n !== false;
+  const i18n = options.i18n === true;
   const snow = options.snow !== false;
   const i18nOverride =
     typeof options.i18nOverride === 'string' && options.i18nOverride.trim()

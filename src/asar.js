@@ -656,7 +656,7 @@ export async function patchAppAsar(options = {}) {
   const logger = options.logger ?? console;
   const avatar = options.avatar !== false;
   const shift = options.shift !== false;
-  const i18n = options.i18n !== false;
+  const i18n = options.i18n === true;
   const snow = options.snow !== false;
   const i18nOverride = options.i18nOverride;
 

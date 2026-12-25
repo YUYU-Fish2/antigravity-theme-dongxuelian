@@ -109,7 +109,7 @@ test('bin/watch.js 经 watchLoop 从默认缓存注入，编译器模块可缺�
     const script = '"default cache"';
     writeFileSync(join(cacheDir, 'payload-cache.js'), script);
     writeFileSync(join(cacheDir, 'payload-cache.json'), JSON.stringify({
-      fingerprint: computePayloadFingerprint({ resolvedRoot: dir, avatar: true, shift: true, i18n: true }),
+      fingerprint: computePayloadFingerprint({ resolvedRoot: dir, avatar: true, shift: true, i18n: false }),
       version: 'test', scriptFile: 'payload-cache.js',
       scriptSha256: createHash('sha256').update(script).digest('hex'),
     }));
@@ -132,7 +132,7 @@ test('bin/watch.js 经 watchLoop 从默认缓存注入，编译器模块可缺�
         else reject(new Error('watch 异常退出 ' + code));
       });
     });
-    assert.deepEqual(server.getPageState('cached').evaluations, [script]);
+    assert.equal(server.getPageState('cached').evaluations[0], script);
   } finally {
     await worker?.terminate();
     await server.close();
@@ -186,7 +186,7 @@ test('readPort 与 parseCliArgs 校验端口、开关与异常参数', () => {
     port: 9222,
     avatar: false,
     shift: false,
-    i18n: true,
+    i18n: false,
     snow: true,
     i18nOverride: undefined,
     daemon: false,
@@ -197,7 +197,7 @@ test('readPort 与 parseCliArgs 校验端口、开关与异常参数', () => {
     port: 9444,
     avatar: true,
     shift: true,
-    i18n: true,
+    i18n: false,
     snow: true,
     i18nOverride: undefined,
     daemon: false,
@@ -208,7 +208,7 @@ test('readPort 与 parseCliArgs 校验端口、开关与异常参数', () => {
     port: undefined,
     avatar: true,
     shift: true,
-    i18n: true,
+    i18n: false,
     snow: true,
     i18nOverride: undefined,
     daemon: true,
@@ -651,6 +651,7 @@ test('startWatch 监听目录变化支持新建 user/i18n.override.json 热重�
       rootDir: tempRoot,
       portFile,
       pidFile,
+      i18n: true,
       pollIntervalMs: 5000,
       cssDebounceMs: 40,
       logger: silentLogger,
@@ -784,7 +785,7 @@ test('候选地址上的协议、宿主全局标识、主题类和结构特征�
 
 test('document-start 未确认宿主时等待 DOM 就绪，复核后只初始化合法宿主', async () => {
   const fast = buildFastPaintScript('body {}');
-  const full = buildInjectScript('body {}', { i18nDict: { Settings: '设置' } });
+  const full = buildInjectScript('body {}', { i18n: true, i18nDict: { Settings: '设置' } });
   for (const host of [false, true]) {
     const page = createDevPage();
     const { document, elements: { body, docEl } } = page;
@@ -1391,6 +1392,7 @@ test('回归测试：MiniWebSocket UTF-8 关闭原因截断/半开兜底/64位�
       rootDir: tempRoot,
       portFile: nestedPortFile,
       pidFile: watchPidFile,
+      i18n: true,
       cssDebounceMs: 40,
       logger: { log: () => {}, warn: () => {}, error: () => {} },
     });
@@ -1444,16 +1446,16 @@ test('prepareRuntimePayload 预编译指纹缓存命中、配置变更失效与�
   writeFileSync(join(tempRoot, 'assets', 'i18n', 'zh-CN.json'), JSON.stringify({ 'New Conversation': '新建对话' }), 'utf8');
 
   try {
-    const first = prepareRuntimePayload({ rootDir: tempRoot, cacheFile });
+    const first = prepareRuntimePayload({ rootDir: tempRoot, i18n: true, cacheFile });
     assert.equal(first.fromCache, false);
     assert.equal(existsSync(cacheFile), true);
 
-    const second = prepareRuntimePayload({ rootDir: tempRoot, cacheFile });
+    const second = prepareRuntimePayload({ rootDir: tempRoot, i18n: true, cacheFile });
     assert.equal(second.fromCache, true);
     assert.equal(second.script, first.script);
     assert.equal(second.version, first.version);
 
-    const optChanged = prepareRuntimePayload({ rootDir: tempRoot, avatar: false, cacheFile });
+    const optChanged = prepareRuntimePayload({ rootDir: tempRoot, avatar: false, i18n: true, cacheFile });
     assert.equal(optChanged.fromCache, false);
     assert.notEqual(optChanged.script, first.script);
 
@@ -1462,7 +1464,7 @@ test('prepareRuntimePayload 预编译指纹缓存命中、配置变更失效与�
       JSON.stringify({ 'New Conversation': '新建会话缓存失效' }),
       'utf8',
     );
-    const srcChanged = prepareRuntimePayload({ rootDir: tempRoot, avatar: false, cacheFile });
+    const srcChanged = prepareRuntimePayload({ rootDir: tempRoot, avatar: false, i18n: true, cacheFile });
     assert.equal(srcChanged.fromCache, false);
     assert.match(srcChanged.script, /新建会话缓存失效/);
   } finally {

@@ -351,7 +351,6 @@ test('normalizeInstallOptions 与 buildWatchDaemonArgs 正确标准化选项并�
     '9333',
     '--no-avatar',
     '--no-shift',
-    '--no-i18n',
     '--i18n-override',
     join('E:\\示例\\主题目录', './custom/i18n.json'),
   ]);
@@ -360,7 +359,7 @@ test('normalizeInstallOptions 与 buildWatchDaemonArgs 正确标准化选项并�
     { avatar: true, shift: true, i18n: true },
     { includeIfNotRunning: false }
   );
-  assert.deepEqual(noGuardArgs, ['--daemon']);
+  assert.deepEqual(noGuardArgs, ['--daemon', '--i18n']);
 });
 
 test('自启模板拒绝路径、参数中的 CR、LF、NUL，Linux Exec 双层转义', () => {
@@ -554,7 +553,7 @@ test('rotateLogIfNeeded 正确轮转超限日志，--if-not-running 不重复启
       port: 9229,
       avatar: true,
       shift: true,
-      i18n: true,
+      i18n: false,
       snow: true,
       i18nOverride: undefined,
       daemon: true,

@@ -101,7 +101,7 @@ export function normalizeInstallOptions(options = {}, cwd = process.cwd()) {
     port: options.port !== undefined && options.port !== null ? Number(templateValue(options.port)) : undefined,
     avatar: options.avatar !== false,
     shift: options.shift !== false,
-    i18n: options.i18n !== false,
+    i18n: options.i18n === true,
     snow: options.snow !== false,
     i18nOverride: overrideRaw ? resolve(cwd, overrideRaw) : undefined,
   };
@@ -127,8 +127,8 @@ export function buildWatchDaemonArgs(options = {}, { includeIfNotRunning = true 
   if (options.shift === false) {
     args.push('--no-shift');
   }
-  if (options.i18n === false) {
-    args.push('--no-i18n');
+  if (options.i18n === true) {
+    args.push('--i18n');
   }
   if (options.snow === false) {
     args.push('--no-snow');

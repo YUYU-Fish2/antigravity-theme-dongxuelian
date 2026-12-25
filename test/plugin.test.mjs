@@ -181,7 +181,7 @@ test('正式 Sidecar 使用部署副本，显式热读才随开发目录变化�
   fs.appendFileSync(css, '\n.dxl-deployed { color: red; }');
   const i18nOverride = join(rootDir, 'extra.json');
   writeFileSync(i18nOverride, JSON.stringify({ 'New Conversation': '独立词典副本' }));
-  await installPlugin({ rootDir, home, env, i18nOverride, patchLaunch: false, port: server.port, logger: { log() {} } });
+  await installPlugin({ rootDir, home, env, i18n: true, i18nOverride, patchLaunch: false, port: server.port, logger: { log() {} } });
   const settings = JSON.parse(readFileSync(paths.settingsFile, 'utf8'));
   assert.equal(readFileSync(settings.i18nOverride, 'utf8'), readFileSync(i18nOverride, 'utf8'));
   const cache = JSON.parse(readFileSync(paths.payloadCacheFile, 'utf8'));
@@ -575,7 +575,7 @@ test('installPlugin -> getPluginStatus -> uninstallPlugin 完整隔离闭环并�
     }
     assert.ok(webPort, 'Sidecar 应在 integration-state.json 中写入动态分配的 webPort');
     assert.ok(stateJson, 'Sidecar 回退控制面板服务应成功响应 /api/state');
-    assert.deepEqual(stateJson.settings, { avatar: true, shift: true, i18n: true, snow: true });
+    assert.deepEqual(stateJson.settings, { avatar: true, shift: true, i18n: false, snow: true });
     assert.doesNotMatch(JSON.stringify(stateJson), /repoRoot|i18nOverride|DevToolsActivePort|stack|webPort/);
     const base = `http://127.0.0.1:${webPort}`;
     const headers = { 'Content-Type': 'application/json', 'X-DXL-Token': 'test-token-123' };

@@ -205,7 +205,7 @@ test('parseCliArgs 与 formatUsage 正确解析 --no-i18n 与 --i18n-override �
     ifNotRunning: false,
     help: false,
   });
-  assert.deepEqual(parseCliArgs(['--i18n-override=./user/my.json']), {
+  assert.deepEqual(parseCliArgs(['--i18n', '--i18n-override=./user/my.json']), {
     port: undefined,
     avatar: true,
     shift: true,
@@ -453,7 +453,7 @@ test('Mock CDP 端到端验证 --i18n-override 注入与热重载字典更新', 
     server.addPage({ id: 'win-1', title: 'Antigravity', url: 'https://127.0.0.1:50000/c/1' });
     const silentLogger = { log: () => {}, warn: () => {}, error: () => {} };
 
-    const injectRes = await injectOnce({ portFile, i18nOverride: overridePath, logger: silentLogger });
+    const injectRes = await injectOnce({ portFile, i18n: true, i18nOverride: overridePath, logger: silentLogger });
     assert.equal(injectRes.injectedCount, 1);
     const page1 = domMap.get('win-1');
     assert.equal(page1.customLabel.textContent, '开始新对话');
@@ -461,6 +461,7 @@ test('Mock CDP 端到端验证 --i18n-override 注入与热重载字典更新', 
     const watcher = await startWatch({
       portFile,
       pidFile,
+      i18n: true,
       i18nOverride: overridePath,
       pollIntervalMs: 5000,
       logger: silentLogger,

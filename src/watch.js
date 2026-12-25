@@ -513,7 +513,7 @@ export async function startWatch(options = {}) {
     payloadCacheFile,
     avatar = true,
     shift = true,
-    i18n = true,
+    i18n = false,
     snow = true,
     i18nOverride,
     watchCoreAssets = true,
@@ -1391,7 +1391,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     port: undefined,
     avatar: true,
     shift: true,
-    i18n: true,
+    i18n: false,
     snow: true,
     i18nOverride: undefined,
     daemon: false,
@@ -1436,6 +1436,10 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     }
     if (arg === '--no-shift') {
       options.shift = false;
+      continue;
+    }
+    if (arg === '--i18n') {
+      options.i18n = true;
       continue;
     }
     if (arg === '--no-i18n') {
@@ -1516,7 +1520,8 @@ export function formatUsage(commandName = 'inject') {
     '  --port <端口>             手动指定 Antigravity CDP 端口（默认读取 DevToolsActivePort）',
     '  --no-avatar               不注入侧边栏 24px 冬雪莲头像徽标',
     '  --no-shift                关闭对话流居中阅读偏移微调',
-    '  --no-i18n                 关闭界面简体中文汉化（若已汉化则自动还原英文）',
+    '  --i18n                    开启离线简体中文汉化（默认关闭，Antigravity 2.43+ 已内置官方中文）',
+    '  --no-i18n                 显式关闭离线简体中文汉化（若已汉化则自动还原原文）',
     '  --no-snow                 关闭窗外微雪与输入框暖纸雪脊/霜息效果',
     '  --i18n-override <路径>    指定额外的用户覆盖词典 JSON 文件',
     '  --app-asar <路径>         手动指定 Antigravity resources/app.asar 路径（用于 patch-app/unpatch-app）',
