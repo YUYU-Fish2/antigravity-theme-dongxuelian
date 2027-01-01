@@ -337,6 +337,9 @@ export class CdpSession {
     } catch {
       return;
     }
+    if (!payload || typeof payload !== 'object') {
+      return;
+    }
 
     if (payload.id !== undefined) {
       const entry = this.pending.get(payload.id);

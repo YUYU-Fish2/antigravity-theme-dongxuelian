@@ -360,6 +360,14 @@ test('normalizeInstallOptions 与 buildWatchDaemonArgs 正确标准化选项并�
     { includeIfNotRunning: false }
   );
   assert.deepEqual(noGuardArgs, ['--daemon', '--i18n']);
+
+  const i18nOnlyNorm = normalizeInstallOptions({ i18nOnly: true });
+  assert.equal(i18nOnlyNorm.i18nOnly, true);
+  assert.equal(i18nOnlyNorm.i18n, true);
+  assert.equal(i18nOnlyNorm.avatar, false);
+  assert.equal(i18nOnlyNorm.shift, false);
+  assert.equal(i18nOnlyNorm.snow, false);
+  assert.deepEqual(buildWatchDaemonArgs(i18nOnlyNorm, { includeIfNotRunning: false }), ['--daemon', '--i18n-only']);
 });
 
 test('自启模板拒绝路径、参数中的 CR、LF、NUL，Linux Exec 双层转义', () => {
@@ -554,6 +562,7 @@ test('rotateLogIfNeeded 正确轮转超限日志，--if-not-running 不重复启
       avatar: true,
       shift: true,
       i18n: false,
+      i18nOnly: false,
       snow: true,
       i18nOverride: undefined,
       daemon: true,

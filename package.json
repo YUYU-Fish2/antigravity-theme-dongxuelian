@@ -27,6 +27,11 @@
     "watch": "node bin/watch.js",
     "remove": "node bin/remove.js",
     "test": "node --test test/*.test.mjs",
-    "check": "node scripts/check.mjs"
+    "check": "node scripts/check.mjs",
+    "native:build": "node scripts/build-native-theme.mjs",
+    "native:check": "node scripts/check-native-theme.mjs",
+    "native:install": "node scripts/sync-native-theme.mjs",
+    "native:doctor": "node scripts/native-doctor.mjs",
+    "native:restore-locale": "node scripts/native-doctor.mjs --restore-locale"
   }
 }

@@ -24,7 +24,9 @@ import {
 import { MiniWebSocket, httpGetJson } from '../src/net.js';
 import { assertLocalCdpWsUrl } from '../src/cdp-client.js';
 import { cleanupExitedPidFile, computePayloadFingerprint, injectPageSession, isOurElectronNodeCommandLine } from '../src/watch.js';
-import { getPayloadCacheScriptPath, injectOnce, parseCliArgs, prepareRuntimePayload, removeOnce, startWatch } from '../src/runner.js';
+import { getPayloadCacheScriptPath, injectOnce, parseCliArgs, prepareRuntimePayload, removeOnce, runCli, startWatch } from '../src/runner.js';
+import { patchAppAsar } from '../src/asar.js';
+import { installPlugin } from '../src/plugin.js';
 import { startMockCdpServer } from './helpers/mock-cdp.mjs';
 import { createMockAntigravityPage } from './helpers/mock-dom.mjs';
 
@@ -187,6 +189,7 @@ test('readPort 与 parseCliArgs 校验端口、开关与异常参数', () => {
     avatar: false,
     shift: false,
     i18n: false,
+    i18nOnly: false,
     snow: true,
     i18nOverride: undefined,
     daemon: false,
@@ -198,6 +201,7 @@ test('readPort 与 parseCliArgs 校验端口、开关与异常参数', () => {
     avatar: true,
     shift: true,
     i18n: false,
+    i18nOnly: false,
     snow: true,
     i18nOverride: undefined,
     daemon: false,
@@ -209,6 +213,7 @@ test('readPort 与 parseCliArgs 校验端口、开关与异常参数', () => {
     avatar: true,
     shift: true,
     i18n: false,
+    i18nOnly: false,
     snow: true,
     i18nOverride: undefined,
     daemon: true,
@@ -1657,9 +1662,11 @@ test('启动提速优化：startWatch 解耦首屏注入与新文档预注册、
   });
   server.addPage({ id: 'boot-fast-win', title: 'Antigravity Boot' });
 
+  let registrations = 0;
   class DelayedNewDocWebSocket extends MiniWebSocket {
     send(data) {
       if (typeof data === 'string' && data.includes('"Page.addScriptToEvaluateOnNewDocument"')) {
+        registrations++;
         setTimeout(() => {
           if (this.readyState === 1) {
             super.send(data);
@@ -1682,7 +1689,6 @@ test('启动提速优化：startWatch 解耦首屏注入与新文档预注册、
     const warm = prepareRuntimePayload({ rootDir: ROOT, i18n: false, cacheFile });
     assert.equal(warm.fromCache, false);
 
-    const t0 = Date.now();
     const watcher = await startWatch({
       rootDir: ROOT,
       portFile,
@@ -1693,16 +1699,17 @@ test('启动提速优化：startWatch 解耦首屏注入与新文档预注册、
       WebSocketImpl: DelayedNewDocWebSocket,
       logger: { log: () => {}, warn: () => {}, error: () => {} },
     });
-    const elapsedMs = Date.now() - t0;
     try {
       assert.equal(watcher.getAttachedCount(), 1, '首屏 evaluate 完成后应立即挂载页面');
-      assert.ok(elapsedMs < 110, `startWatch 不应等待 120ms 的新文档预注册延迟（实测 ${elapsedMs}ms）`);
+      const page = server.getPageState('boot-fast-win');
+      assert.equal(page.docScripts.size, 0, '首屏挂载时，延迟的预注册应尚未完成');
 
       // 立即触发热更新：必须等待首轮异步注册完成并移除旧 scriptId，再注册新脚本
       const reloaded = await watcher.reinjectNow();
       assert.equal(reloaded, 1);
+      assert.equal(registrations, 2, '首次注册和热重载均应发出注册请求');
       assert.equal(
-        server.getPageState('boot-fast-win').docScripts.size,
+        page.docScripts.size,
         1,
         '延迟注册竞态下热重载后仍应仅保留 1 份新文档脚本',
       );
@@ -2048,5 +2055,187 @@ test('审计回归：Electron Sidecar 命令行识别、PID 归属清理、stop 
   } finally {
     await cdpServer.close();
     rmSync(stopDir, { recursive: true, force: true });
+  }
+});
+
+test('--i18n-only 仅启用离线汉化、绝不污染原生主题 DOM，且在官方中文生效时自动让出还原', async () => {
+  const parsed = parseCliArgs(['--i18n-only']);
+  assert.equal(parsed.i18nOnly, true);
+  assert.equal(parsed.i18n, true);
+  assert.equal(parsed.avatar, false);
+  assert.equal(parsed.shift, false);
+  assert.equal(parsed.snow, false);
+  assert.throws(() => parseCliArgs(['--i18n-only', '--no-i18n']), /不能与 --no-i18n 同时使用/);
+  assert.throws(() => buildInjectScript('', { enableTheme: false, i18n: false }), /必须启用 i18n/);
+
+  const fpTheme = computePayloadFingerprint({ resolvedRoot: String(ROOT), avatar: false, shift: false, i18n: true, i18nOnly: false, snow: false });
+  const fpOnly = computePayloadFingerprint({ resolvedRoot: String(ROOT), avatar: false, shift: false, i18n: true, i18nOnly: true, snow: false });
+  assert.notEqual(fpTheme, fpOnly);
+
+  const builtPayload = prepareRuntimePayload({ rootDir: ROOT, i18nOnly: true });
+  assert.equal(builtPayload.css, '');
+  assert.equal(builtPayload.fastCss, '');
+  assert.equal(builtPayload.fastScript, '');
+  assert.ok(builtPayload.script.length > 0);
+
+  // 1. 英文页面下仅汉化 UI 文本，不注入任何样式标签、主题属性、舞台、头像或雪花
+  const page = createMockAntigravityPage({ light: true });
+  page.elements.docEl.setAttribute('lang', 'en');
+  const navBtn = page.document.createElement('button');
+  const navText = page.document.createTextNode('New Conversation');
+  navBtn.appendChild(navText);
+  page.elements.sidebar.appendChild(navBtn);
+
+  const script = buildInjectScript('', {
+    i18nOnly: true,
+    i18nDict: { 'New Conversation': '新建对话' },
+    version: '0.1.0-test',
+  });
+  const res = page.evaluate(script);
+  assert.equal(res.injected, true);
+  assert.equal(res.mode, 'i18n-only');
+  assert.equal(res.hasI18n, true);
+  assert.equal(res.i18nYielded, false);
+  assert.equal(page.window.__dxlMode, 'i18n-only');
+  assert.equal(navText.nodeValue, '新建对话');
+  assert.equal(page.document.getElementById('dxl-antigravity-theme'), null);
+  assert.equal(page.elements.docEl.getAttribute('data-dxl-theme'), null);
+  assert.equal(page.document.querySelector('[data-dxl-stage]'), null);
+  assert.equal(page.document.querySelector('[data-dxl-avatar]'), null);
+  assert.equal(page.document.querySelector('canvas[data-dxl-snow]'), null);
+
+  // 2. 当官方语言切换到 zh-CN 时，rootObserver 同步立即停译并释放所有权标记，绝不把官方同值中文还原回英文
+  navBtn.setAttribute('title', 'New Conversation');
+  const titleTrigger = page.observers.find((obs) => !obs.options?.attributeFilter?.includes('lang'));
+  if (titleTrigger) titleTrigger.cb([{ type: 'attributes', target: navBtn, attributeName: 'title' }]);
+  page.elements.docEl.setAttribute('lang', 'zh-CN');
+  // 故意使用延迟的异步 RAF，验证官方中文接管在 MutationObserver 回调中同步停译而非等下一帧
+  const queuedRafs = [];
+  page.window.requestAnimationFrame = (cb) => {
+    queuedRafs.push(cb);
+    return queuedRafs.length;
+  };
+  const rootObs = page.observers.find((obs) => obs.options?.attributeFilter?.includes('lang'));
+  assert.ok(rootObs, 'i18n-only 模式应监听 documentElement 的 lang 属性变化');
+  rootObs.cb([{ type: 'attributes', target: page.elements.docEl, attributeName: 'lang' }]);
+  // 保持官方同值译文不被还原回英文，且所有权追踪标记已清空
+  assert.equal(navText.nodeValue, '新建对话');
+  assert.equal(navBtn.getAttribute('data-dxl-orig-title'), null);
+  // 官方中文接管后新增英文节点也不再被离线控制器翻译
+  const lateSpan = page.document.createElement('span');
+  const lateText = page.document.createTextNode('New Conversation');
+  lateSpan.appendChild(lateText);
+  page.elements.sidebar.appendChild(lateSpan);
+  for (const obs of page.observers) {
+    if (obs !== rootObs && obs.connected) obs.cb([{ type: 'childList', target: page.elements.sidebar, addedNodes: [lateSpan] }]);
+  }
+  assert.equal(lateText.nodeValue, 'New Conversation');
+
+  // 3. 若语言再次切回英文，离线汉化自动恢复生效
+  page.elements.docEl.setAttribute('lang', 'en');
+  rootObs.cb([{ type: 'attributes', target: page.elements.docEl, attributeName: 'lang' }]);
+  while (queuedRafs.length) queuedRafs.shift()();
+  assert.equal(lateText.nodeValue, '新建对话');
+
+  // 4. 卸载表达式彻底清理 __dxlMode / __dxlCleanup 并还原仍归属离线汉化的文本
+  const removed = page.evaluate(REMOVE_EXPRESSION);
+  assert.equal(removed.removed, true);
+  assert.equal(removed.mode, 'i18n-only');
+  assert.equal(lateText.nodeValue, 'New Conversation');
+  assert.equal(page.window.__dxlMode, undefined);
+  assert.equal(page.window.__dxlCleanup, undefined);
+
+  // 4b. P1-01 隔离回归：页面已有主题样式/属性/舞台/头像/雪花时，纯汉化注入、热重载和卸载绝不删除或改动这些 DOM
+  const isoPage = createMockAntigravityPage({ light: true });
+  isoPage.elements.docEl.setAttribute('lang', 'en');
+  isoPage.elements.docEl.setAttribute('data-dxl-theme', 'existing');
+  const preStyle = isoPage.document.createElement('style');
+  preStyle.id = 'dxl-antigravity-theme';
+  preStyle.textContent = 'body { color: inherit; }';
+  isoPage.elements.head.appendChild(preStyle);
+  isoPage.elements.stage.setAttribute('data-dxl-stage', 'conversation');
+  const preAvatar = isoPage.document.createElement('span');
+  preAvatar.setAttribute('data-dxl-avatar', 'true');
+  isoPage.elements.sidebarHeader.appendChild(preAvatar);
+  const preSnow = isoPage.document.createElement('canvas');
+  preSnow.setAttribute('data-dxl-snow', 'stage');
+  isoPage.elements.stage.appendChild(preSnow);
+
+  isoPage.evaluate(script);
+  isoPage.evaluate(script); // 重复热重载
+  isoPage.evaluate(REMOVE_EXPRESSION);
+  assert.equal(isoPage.document.getElementById('dxl-antigravity-theme'), preStyle);
+  assert.equal(isoPage.elements.docEl.getAttribute('data-dxl-theme'), 'existing');
+  assert.equal(isoPage.elements.stage.getAttribute('data-dxl-stage'), 'conversation');
+  assert.equal(isoPage.document.querySelector('[data-dxl-avatar]'), preAvatar);
+  assert.equal(isoPage.document.querySelector('canvas[data-dxl-snow]'), preSnow);
+
+  // 4c. P1-02 回归：不支持 --i18n-only 的命令入口与 API 明确拒绝
+  await assert.rejects(() => patchAppAsar({ rootDir: ROOT, i18nOnly: true }), /暂不支持 patch-app/);
+  await assert.rejects(() => installPlugin({ rootDir: ROOT, i18nOnly: true }), /暂不支持 install-plugin/);
+  const origExitCode = process.exitCode;
+  const origError = console.error;
+  const errors = [];
+  console.error = (msg) => errors.push(String(msg));
+  try {
+    process.exitCode = 0;
+    let called = false;
+    await runCli('patch-app', async () => { called = true; }, ['--i18n-only']);
+    assert.equal(called, false);
+    assert.equal(process.exitCode, 1);
+    assert.ok(errors.some((m) => m.includes('--i18n-only')));
+  } finally {
+    console.error = origError;
+    process.exitCode = origExitCode;
+  }
+
+  // 5. 若注入瞬间页面已是官方 zh-CN，则立即让出不翻译
+  const zhPage = createMockAntigravityPage({ light: true });
+  zhPage.elements.docEl.setAttribute('lang', 'zh-CN');
+  const zhBtn = zhPage.document.createElement('button');
+  const zhText = zhPage.document.createTextNode('New Conversation');
+  zhBtn.appendChild(zhText);
+  zhPage.elements.sidebar.appendChild(zhBtn);
+  const zhRes = zhPage.evaluate(script);
+  assert.equal(zhRes.injected, true);
+  assert.equal(zhRes.mode, 'i18n-only');
+  assert.equal(zhRes.i18nYielded, true);
+  assert.equal(zhText.nodeValue, 'New Conversation');
+  assert.equal(zhPage.document.getElementById('dxl-antigravity-theme'), null);
+
+  // 6. startWatch({ i18nOnly: true }) 正常挂载并经 I18N_ONLY_PRESENT_EXPRESSION 保持稳定
+  const domMap = new Map();
+  const cdpServer = await startMockCdpServer({
+    onEvaluate: (pageState, expr) => {
+      if (!domMap.has(pageState.id)) {
+        const p = createMockAntigravityPage({ light: true });
+        p.elements.docEl.setAttribute('lang', 'en');
+        domMap.set(pageState.id, p);
+      }
+      return domMap.get(pageState.id).evaluate(expr);
+    },
+  });
+  const watchDir = mkdtempSync(join(tmpdir(), 'dxl-i18n-only-watch-'));
+  const portFile = join(watchDir, 'DevToolsActivePort');
+  const pidFile = join(watchDir, '.watch.pid');
+  writeFileSync(portFile, `${cdpServer.port}\n`, 'utf8');
+  try {
+    cdpServer.addPage({ id: 'i18n-only-win', title: 'Antigravity Native' });
+    const watcher = await startWatch({
+      rootDir: ROOT,
+      portFile,
+      pidFile,
+      i18nOnly: true,
+      watchCoreAssets: false,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    assert.equal(watcher.getAttachedCount(), 1);
+    const mockPage = domMap.get('i18n-only-win');
+    assert.equal(mockPage.window.__dxlMode, 'i18n-only');
+    assert.equal(mockPage.document.getElementById('dxl-antigravity-theme'), null);
+    await watcher.stop();
+  } finally {
+    await cdpServer.close();
+    rmSync(watchDir, { recursive: true, force: true });
   }
 });

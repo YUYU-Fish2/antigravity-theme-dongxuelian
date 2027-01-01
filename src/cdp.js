@@ -193,19 +193,34 @@ function cleanupDxlDom(styleId, restoreDomFn) {
  */
 export function buildInjectScript(
   css,
-  { avatarDataUri = '', avatar = true, shift = true, i18n = false, i18nDict = null, snow = true, version = '0.1.0' } = {},
+  {
+    enableTheme = true,
+    i18nOnly = false,
+    avatarDataUri = '',
+    avatar = true,
+    shift = true,
+    i18n = false,
+    i18nDict = null,
+    snow = true,
+    version = '0.1.0',
+  } = {},
 ) {
-  if (typeof css !== 'string' || !css.trim()) {
+  const themeEnabled = Boolean(enableTheme) && !Boolean(i18nOnly);
+  const enableI18n = Boolean(i18n || i18nOnly);
+  if (themeEnabled && (typeof css !== 'string' || !css.trim())) {
     throw new Error('CSS 内容不能为空');
   }
-  const enableI18n = Boolean(i18n);
-  const enableSnow = Boolean(snow);
+  if (!themeEnabled && !enableI18n) {
+    throw new Error('关闭主题注入时必须启用 i18n');
+  }
+  const enableSnow = themeEnabled && Boolean(snow);
   const config = {
     styleId: 'dxl-antigravity-theme',
-    cssText: compactInjectCss(css),
-    avatarUri: avatar && avatarDataUri ? avatarDataUri : '',
-    enableAvatar: Boolean(avatar && avatarDataUri),
-    enableShift: Boolean(shift),
+    enableTheme: themeEnabled,
+    cssText: themeEnabled ? compactInjectCss(css) : '',
+    avatarUri: themeEnabled && avatar && avatarDataUri ? avatarDataUri : '',
+    enableAvatar: Boolean(themeEnabled && avatar && avatarDataUri),
+    enableShift: Boolean(themeEnabled && shift),
     enableI18n,
     enableSnow,
     i18nDict: enableI18n && i18nDict && typeof i18nDict === 'object' ? i18nDict : {},
@@ -332,11 +347,17 @@ const FAST_PAINT_SUFFIX = compactInjectJs(`const existing = document.getElementB
 const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjectJs(cleanupDxlDom.toString())};
   const restoreI18nDom = ${compactInjectJs(restoreI18nDom.toString())};
 
-  if (typeof window.__dxlCleanup === 'function') {
+  if (CFG.enableTheme && typeof window.__dxlCleanup === 'function') {
     try {
       window.__dxlCleanup({ preserveEntered: true });
     } catch {
       // 忽略旧清理句柄异常
+    }
+  } else if (!CFG.enableTheme && window.__dxlMode === 'i18n-only' && typeof window.__dxlCleanup === 'function') {
+    try {
+      window.__dxlCleanup();
+    } catch {
+      // 忽略旧纯汉化清理句柄异常
     }
   }
 
@@ -344,8 +365,9 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
   let observedTarget = null;
   let rootObserver = null;
   let i18nCtrl = CFG.enableI18n ? createI18nController(CFG.i18nDict, CFG.version, restoreI18nDom) : null;
-  let snowCtrl = CFG.enableSnow && typeof createSnowController === 'function' ? createSnowController() : null;
+  let snowCtrl = CFG.enableTheme && CFG.enableSnow && typeof createSnowController === 'function' ? createSnowController() : null;
   let restoredI18nBody = null;
+  let i18nYielded = false;
   CFG.i18nDict = null;
   let cssHash = 2166136261;
   for (let i = 0; i < CFG.cssText.length; i++) {
@@ -372,6 +394,14 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
 
   const isLightTheme = () => Boolean(document.body && document.body.classList.contains('theme-light'));
   const prefersReducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const isOfficialChineseActive = () => {
+    const lang = String(
+      document.documentElement?.getAttribute?.('lang') || document.documentElement?.lang || '',
+    )
+      .trim()
+      .toLowerCase();
+    return lang === 'zh' || lang.startsWith('zh-');
+  };
 
   const clearEntranceTimer = () => {
     if (enterTimer) {
@@ -768,8 +798,53 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
     }
   };
 
+  const relinquishI18nMarks = (root) => {
+    if (!root || typeof document === 'undefined') return;
+    const origTextMap =
+      typeof window !== 'undefined' && window.__dxlOrigTextMap instanceof WeakMap
+        ? window.__dxlOrigTextMap
+        : null;
+    try {
+      if (origTextMap && typeof document.createTreeWalker === 'function') {
+        const showText = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_TEXT : 4;
+        const walker = document.createTreeWalker(root, showText);
+        while (walker.nextNode()) {
+          origTextMap.delete(walker.currentNode);
+        }
+      }
+      const attrNames = ['title', 'placeholder', 'aria-label'];
+      const selector = attrNames
+        .flatMap((attr) => ['[data-dxl-orig-' + attr + ']', '[data-dxl-orig-' + attr + '-last]'])
+        .join(', ');
+      if (typeof root.querySelectorAll === 'function') {
+        for (const el of root.querySelectorAll(selector)) {
+          for (const attr of attrNames) {
+            el.removeAttribute('data-dxl-orig-' + attr);
+            el.removeAttribute('data-dxl-orig-' + attr + '-last');
+            delete el['__dxl_attr_ver_' + attr];
+          }
+        }
+      }
+    } catch {
+      // 忽略释放离线汉化所有权标记时的异常
+    }
+  };
+
+  const yieldI18nToOfficial = () => {
+    if (!i18nCtrl || i18nYielded) return;
+    // 官方中文接管时立即停止离线扫描与观察器，并释放所有权标记，绝不将官方译文还原回英文
+    i18nCtrl.stop({ restore: false });
+    if (document.body) relinquishI18nMarks(document.body);
+    i18nYielded = true;
+  };
+
   const syncI18n = () => {
     if (i18nCtrl) {
+      if (!CFG.enableTheme && isOfficialChineseActive()) {
+        yieldI18nToOfficial();
+        return;
+      }
+      i18nYielded = false;
       i18nCtrl.ensureStarted();
     } else if (document.body && restoredI18nBody !== document.body) {
       restoredI18nBody = document.body;
@@ -781,13 +856,15 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
     if (mutating) return;
     mutating = true;
     try {
-      ensureEntranceTransition();
-      ensureStyle();
-      syncHtmlAttributes();
-      ensureReadingArtReveal();
-      syncConversationMarkers();
-      syncSnow();
-      syncSidebarAvatar();
+      if (CFG.enableTheme) {
+        ensureEntranceTransition();
+        ensureStyle();
+        syncHtmlAttributes();
+        ensureReadingArtReveal();
+        syncConversationMarkers();
+        syncSnow();
+        syncSidebarAvatar();
+      }
       syncI18n();
     } finally {
       mutating = false;
@@ -882,36 +959,66 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
   const ensureObserver = () => {
     const target = document.body || document.documentElement;
     if (!target || typeof MutationObserver !== 'function') return;
-    if (observer && observedTarget !== target) {
-      observer.disconnect();
-      observer = null;
-      observedTarget = null;
-    }
-    if (!observer) {
-      observer = new MutationObserver((mutations) => {
-        if (mutating) return;
-        restoreAddedNodesIfI18nOff(mutations);
-        if (shouldScheduleForMutations(mutations)) {
-          scheduleApply();
-        }
-      });
-      observer.observe(target, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['class', 'data-testid', 'role', 'aria-modal', 'data-browser-hole', 'data-has-browser-hole', 'data-has-drawer-browser-hole', 'contenteditable'],
-      });
-      observedTarget = target;
+    if (CFG.enableTheme) {
+      if (observer && observedTarget !== target) {
+        observer.disconnect();
+        observer = null;
+        observedTarget = null;
+      }
+      if (!observer) {
+        observer = new MutationObserver((mutations) => {
+          if (mutating) return;
+          restoreAddedNodesIfI18nOff(mutations);
+          if (shouldScheduleForMutations(mutations)) {
+            scheduleApply();
+          }
+        });
+        observer.observe(target, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['class', 'data-testid', 'role', 'aria-modal', 'data-browser-hole', 'data-has-browser-hole', 'data-has-drawer-browser-hole', 'contenteditable'],
+        });
+        observedTarget = target;
+      }
     }
     if (!rootObserver && document.documentElement) {
-      rootObserver = new MutationObserver(() => {
+      rootObserver = new MutationObserver((mutations) => {
         if (mutating) return;
+        const langChanged =
+          !CFG.enableTheme &&
+          Array.isArray(mutations) &&
+          mutations.some((m) => m && m.type === 'attributes' && m.attributeName === 'lang');
+        let needSchedule = false;
         if (document.body && document.body !== observedTarget) {
-          ensureObserver();
+          if (CFG.enableTheme) ensureObserver();
+          else observedTarget = document.body;
+          needSchedule = true;
+        }
+        if (langChanged) {
+          if (isOfficialChineseActive()) {
+            // 同步立即停译，避免等到下一帧 RAF 才让出
+            if (rafPending && rafId) {
+              const cancel = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
+              cancel(rafId);
+              rafPending = false;
+              rafId = 0;
+            }
+            yieldI18nToOfficial();
+          } else {
+            needSchedule = true;
+          }
+        }
+        if (needSchedule) {
           scheduleApply();
         }
       });
-      rootObserver.observe(document.documentElement, { childList: true });
+      rootObserver.observe(document.documentElement, {
+        childList: true,
+        attributes: !CFG.enableTheme,
+        attributeFilter: !CFG.enableTheme ? ['lang'] : undefined,
+      });
+      if (!CFG.enableTheme) observedTarget = document.body || null;
     }
   };
 
@@ -959,12 +1066,20 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
       i18nCtrl.stop({ restore: false });
       i18nCtrl = null;
     }
-    cleanupDxlDom(CFG.styleId, restoreI18nDom);
-    if (keepEntered && document.documentElement) {
-      document.documentElement.setAttribute('data-dxl-entered', 'true');
+    const wasYielded = i18nYielded;
+    i18nYielded = false;
+    if (CFG.enableTheme) {
+      cleanupDxlDom(CFG.styleId, restoreI18nDom);
+      if (keepEntered && document.documentElement) {
+        document.documentElement.setAttribute('data-dxl-entered', 'true');
+      }
+    } else if (document.body && !wasYielded) {
+      // 纯汉化模式清理绝不触碰主题样式/属性/舞台/头像/雪花，仅还原自身离线翻译
+      restoreI18nDom(document.body);
     }
     if (window.__dxlCleanup === cleanup) {
       delete window.__dxlCleanup;
+      delete window.__dxlMode;
     }
   };
 
@@ -974,6 +1089,7 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
   };
 
   window.__dxlCleanup = cleanup;
+  window.__dxlMode = CFG.enableTheme ? 'theme' : 'i18n-only';
   applyAll();
   ensureObserver();
   if (document.readyState === 'loading') {
@@ -982,18 +1098,20 @@ const INJECT_SUFFIX_BODY = compactInjectJs(`const cleanupDxlDom = ${compactInjec
   }
 
   const conflicts = [];
-  if (document.getElementById('ag-custom-fonts')) {
+  if (CFG.enableTheme && document.getElementById('ag-custom-fonts')) {
     conflicts.push('chuanban-antigravity-theme-patch');
   }
 
   return {
     injected: true,
+    mode: CFG.enableTheme ? 'theme' : 'i18n-only',
     version: CFG.version,
     lightMode: isLightTheme(),
     hasStage: Boolean(document.querySelector('[data-dxl-stage="conversation"]')),
     hasAvatar: Boolean(document.querySelector('[data-dxl-avatar="true"]')),
-    hasSnow: Boolean(CFG.enableSnow && document.querySelector('canvas[data-dxl-snow="stage"]')),
+    hasSnow: Boolean(CFG.enableTheme && CFG.enableSnow && document.querySelector('canvas[data-dxl-snow="stage"]')),
     hasI18n: CFG.enableI18n,
+    i18nYielded,
     conflicts,
   };
 })();`);
@@ -1018,14 +1136,37 @@ export const REMOVE_EXPRESSION = compactInjectJs(`(() => {
   if (skipped && (skipped !== 'non-antigravity-host' || !hasTraces())) return { removed: false, skipped };
   const cleanupDxlDom = ${compactInjectJs(cleanupDxlDom.toString())};
   const restoreI18nDom = ${compactInjectJs(restoreI18nDom.toString())};
+  const isI18nOnly = window.__dxlMode === 'i18n-only';
+  const removedI18nAttrs = document.querySelectorAll(
+    '[data-dxl-orig-title], [data-dxl-orig-placeholder], [data-dxl-orig-aria-label]',
+  ).length;
+  if (isI18nOnly) {
+    if (typeof window.__dxlCleanup === 'function') {
+      try {
+        window.__dxlCleanup();
+      } catch {
+        // 忽略清理回调中的异常并继续兜底清扫
+      }
+    }
+    if (document.body) restoreI18nDom(document.body);
+    delete window.__dxlCleanup;
+    delete window.__dxlMode;
+    return {
+      removed: true,
+      mode: 'i18n-only',
+      removedStyle: 0,
+      removedStage: 0,
+      removedTrack: 0,
+      removedAvatar: 0,
+      removedSnow: 0,
+      removedI18nAttrs,
+    };
+  }
   const removedStyle = document.getElementById('dxl-antigravity-theme') ? 1 : 0;
   const removedStage = document.querySelectorAll('[data-dxl-stage]').length;
   const removedTrack = document.querySelectorAll('[data-dxl-reading-track]').length;
   const removedAvatar = document.querySelectorAll('[data-dxl-avatar]').length;
   const removedSnow = document.querySelectorAll('canvas[data-dxl-snow]').length;
-  const removedI18nAttrs = document.querySelectorAll(
-    '[data-dxl-orig-title], [data-dxl-orig-placeholder], [data-dxl-orig-aria-label]',
-  ).length;
 
   if (typeof window.__dxlCleanup === 'function') {
     try {
@@ -1036,6 +1177,7 @@ export const REMOVE_EXPRESSION = compactInjectJs(`(() => {
   }
   cleanupDxlDom('dxl-antigravity-theme', restoreI18nDom);
   delete window.__dxlCleanup;
+  delete window.__dxlMode;
   return {
     removed: true,
     removedStyle,

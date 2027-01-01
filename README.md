@@ -1,5 +1,37 @@
 # antigravity-theme-dongxuelian
 
+## 当前原生主题 · 冬雪莲「雪国列车」
+
+双模式主题从 [native-theme/](native-theme/README.md) 开始。安装现有包在仓库根目录运行 `npm run native:install`（需已安装 Node.js 22+ 与带 WebP 支持的 Python 3 / Pillow 用于安装前完整校验），然后在 Antigravity 的插件页打开「冬雪莲 · 雪国列车」，在 **Themes** 下分别对 **Light（浅色）** 和 **Dark（深色）** 卡片各点一次 **Apply**（Antigravity 的 Apply 仅保存当前点击卡片对应的外观模式）。原生模式无需启动 Sidecar 或修改客户端。
+
+若切换账号或冷启动 Antigravity 后发现界面意外回退为英文（`enable-i18n` 实验晚到触发防中途切换保护，导致官方中文被抑制）或想自检浅/深色预设与断点状态，可在开启本地 CDP 端口时运行只读诊断与非侵入恢复：
+
+```bash
+npm run native:doctor          # 只读自检官方中文实验、语言抑制状态、原生双预设与窗口断点（加 --json 输出结构化结果）
+npm run native:restore-locale  # 通过 CDP 查找页面 React 语言上下文并调用 setLocale('zh-CN') 恢复简体中文（默认等待最长 4 秒，不改包）
+```
+
+若某些账号确实未命中官方中文实验（`native:doctor --json` 中 `i18n.enabled` 为 `false`），请先确认未同时运行旧版主题监听进程，再使用纯离线汉化兼容模式（**零 CSS/头像/雪花注入，不覆盖原生主题**，官方中文接管时立即停译并释放所有权标记；仅适用于 `inject` / `watch` / `install-theme`）：
+
+```bash
+npm run watch -- --i18n-only
+```
+
+![冬雪莲浅深色首页与对话排版模拟预览](assets/preview/native-overview.png)
+
+| 要改的内容 | 位置 |
+| --- | --- |
+| 配色、语法色和主题 ID | `native-theme/themes/dongxuelian-{light,dark}.json` |
+| 雪国列车、花笺、夜读和纸纹 | `assets/native-sources/` 和 `assets/textures/web/paper.webp` |
+| 插画排版与导出 | `scripts/build-native-theme.mjs`，通过 `npm run native:build` 重建 |
+| 发行包校验与安装 | `scripts/check-native-theme.mjs`、`scripts/sync-native-theme.mjs` |
+| 官方中文与原生状态自检/恢复 | `scripts/native-doctor.mjs`（`npm run native:doctor` / `npm run native:restore-locale`） |
+| 测试 | `node --test test/native-theme.test.mjs test/native-doctor.test.mjs` 验证原生链路，`npm test` 覆盖整个仓库 |
+
+## 旧版 Sidecar 与 CDP 主题
+
+以下说明和截图适用于旧版。旧版浅色样式入口是 `src/theme.css`，与上方的原生主题分开维护。两者同时使用时，旧版注入的颜色可能覆盖原生配色。
+
 面向 **Google Antigravity 2.x** 桌面客户端的「冬雪莲涂鸦主题（暖纸白 + 灰蓝/靛蓝墨）」外部无损主题与界面简体中文汉化工具。视觉风格与响应式抱书构图移植自原生 DSH 主题项目 [`YUYU-Fish2/dsh-theme-dongxuelian`](https://github.com/YUYU-Fish2/dsh-theme-dongxuelian)（`0.1.0-preview.6`）。
 
 - **三模式注入（按需选用，首选 Sidecar 原生插件）**：
@@ -41,7 +73,7 @@
 ## 效果与特性
 
 - **仅浅色模式生效（视觉主题）**：全部颜色令牌与场景覆盖严格限定在 `html:has(> body.theme-light)` 与 `body.theme-light` 作用域内；将 Antigravity 切换至深色模式（`body.theme-dark`）时自动退出主题视觉，不残留任何覆盖。
-- **全界面简体中文汉化（默认开启）**：汉化适配 Antigravity 2.42.0，内置 5300+ 条 UI 词条（[`assets/i18n/zh-CN.json`](assets/i18n/zh-CN.json)）及百余项动态日期 / 耗时 / 配额 / 权限 / 触发器 / 辅助标签规则，浅/深色模式下均实时跟踪 DOM 变化汉化，并严格排除用户输入、Markdown AI 正文、代码块、`Monaco` 编辑器、终端、文件树文件名、Git 分支名、语音转写文本及权限编辑器 `aria-label="Cancel"`。
+- **全界面简体中文离线汉化（默认关闭，按需启用）**：Antigravity 2.43+ 已内置官方中文，因此离线词典默认关闭；如需在未获官方中文实验的账号下使用，可通过 `--i18n`（配合旧版主题）或 `--i18n-only`（纯汉化、与原生主题共存且在官方 `zh-CN` 生效时自动让出）开启。内置 5399 条 UI 词条（[`assets/i18n/zh-CN.json`](assets/i18n/zh-CN.json)）及百余项动态日期 / 耗时 / 配额 / 权限 / 触发器 / 辅助标签规则，浅/深色模式下均实时跟踪 DOM 变化汉化，并严格排除用户输入、Markdown AI 正文、代码块、`Monaco` 编辑器、终端、文件树文件名、Git 分支名、语音转写文本及权限编辑器 `aria-label="Cancel"`。
 - **暖纸白与蓝墨色板**：以 `#F7F3EB` 纸底、`#FFFDF8` 卡片、`#EDECE9` 侧栏与 `#2C4268` / `#5C6578` 蓝墨正文为核心，配套 `#536B9E` / `#435882` 靛蓝交互高亮与 `#DDE4EF` / `#DDE8FA` 用户气泡及选中行。
 - **全页连续纸面**：使用 `paper.webp`（640px 平铺 + 35% 暖纸白柔光层）贯通侧栏、顶栏与对话画布，消除竖直纸板接缝，并柔化对话列表顶/底部渐隐条。
 - **彩铅抱书场景舞台**：将 `reading.webp` 锚定在主对话舞台（`[data-dxl-stage="conversation"]::before`）负层级，配合 `@container dxl-reading` 容器查询在宽屏（`>=1100px`）、窗口（`900–1099px`）与窄栏（`<900px`）自动退让与遮罩柔边，弹出菜单/下拉框保持实色 `#FFFDF8` 不透底。
@@ -175,7 +207,9 @@ Windows 用户可直接双击对应 `.bat` 文件，各平台均支持在项目�
 | `--port <端口>` | 手动指定本地 CDP 端口（1~65535），跳过 `DevToolsActivePort` 读取 |
 | `--no-avatar` | 禁用侧栏顶部 24px 冬雪莲头像徽标 |
 | `--no-shift` | 关闭 `>=1100px` 宽屏下对话/输入列的左移微调 |
-| `--no-i18n` | 关闭界面简体中文汉化（若已汉化则自动还原原始英文） |
+| `--i18n` | 开启旧版离线简体中文汉化（默认关闭；Antigravity 2.43+ 优先使用官方中文） |
+| `--i18n-only` | 仅开启离线简体中文汉化，不注入旧版主题/头像/雪花/偏移（仅支持 `inject` / `watch` / `install-theme`，不支持 `patch-app` / `install-plugin`；可与原生主题共存并在官方中文接管时自动让出） |
+| `--no-i18n` | 显式关闭离线简体中文汉化（若已汉化则自动还原原始英文） |
 | `--no-snow` | 关闭窗外初雪、输入框物理暖纸雪脊与水彩霜息（同时恢复 2.38 原生季节彩蛋） |
 | `--i18n-override <路径>` | 加载额外的用户覆盖词典 JSON 文件（合并于 `user/i18n.override.json` 之后） |
 | `--app-asar <路径>` | 手动指定 Antigravity `resources/app.asar` 文件路径（用于 `patch-app` / `unpatch-app`） |
@@ -187,8 +221,9 @@ Windows 用户可直接双击对应 `.bat` 文件，各平台均支持在项目�
 
 ```bash
 npm run install-theme -- --no-avatar --no-shift
-npm run inject -- --no-i18n
-npm run watch -- --port 9222 --i18n-override ./user/i18n.override.json
+npm run inject -- --i18n
+npm run watch -- --i18n-only
+npm run watch -- --port 9222 --i18n --i18n-override ./user/i18n.override.json
 ```
 
 ---
@@ -206,7 +241,7 @@ npm run watch -- --port 9222 --i18n-override ./user/i18n.override.json
 
 ## 工作原理与资源占用
 
-Google Antigravity 桌面端目前未提供可改写主聊天区域与左侧边栏皮肤的官方主题 API，因此本项目采用 **无损外部 CDP 运行时注入**（在原生插件模式下由 Antigravity 宿主通过 Sidecar 自动拉起 `sidecars/theme/main.mjs` 驱动注入，并通过 `fs.watch` 监听配置变化与快捷方式参数自愈，无需额外常驻轮询）：
+旧版工具面向无法通过官方原生 `/theme` 预设覆盖的高级 DOM 定制（如离线简体中文词典替换、窗外 Canvas 微雪、侧栏头像与旧版阅读列偏移），采用 **无损外部 CDP 运行时注入**（在旧版 Sidecar 插件模式下由 Antigravity 宿主自动拉起 `sidecars/theme/main.mjs` 驱动注入，并通过 `fs.watch` 监听配置变化与快捷方式参数自愈，无需额外常驻轮询）：
 
 - **后台资源实测**：单 `node.exe` 进程在 Windows 上私有内存约 **35 MB**（工作集约 **59 MB**），稳态空闲时 CPU 占用基本为 **0%**。
 - **日志体积上限**：后台运行日志写入根目录 `watch.log`，超出 `512 KB` 自动轮转为 `watch.log.1`，客户端未运行期间不会刷屏写盘。
@@ -274,7 +309,7 @@ Antigravity 在退出登录或切换账号时会在内部销毁旧窗口并新�
 antigravity-theme-dongxuelian/
 ├─ assets/                    # 沿用自 dsh-theme-dongxuelian 的 WebP 资源、汉化词典与效果图
 │  ├─ characters/web/avatar.webp
-│  ├─ i18n/zh-CN.json         # 内置 UI 简体中文基础词典（3872 词条）
+│  ├─ i18n/zh-CN.json         # 内置 UI 简体中文基础词典（5399 词条）
 │  ├─ preview/overview-light.png
 │  ├─ scenes/web/reading.webp
 │  └─ textures/web/paper.webp

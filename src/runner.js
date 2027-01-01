@@ -76,36 +76,71 @@ export function prepareRuntimePayload({
   avatar = true,
   shift = true,
   i18n = false,
+  i18nOnly = false,
   snow = true,
   i18nOverride,
   cacheFile,
   precomputedFingerprint,
 } = {}) {
+  const effectiveI18nOnly = Boolean(i18nOnly);
+  const effectiveAvatar = effectiveI18nOnly ? false : Boolean(avatar);
+  const effectiveShift = effectiveI18nOnly ? false : Boolean(shift);
+  const effectiveI18n = effectiveI18nOnly ? true : Boolean(i18n);
+  const effectiveSnow = effectiveI18nOnly ? false : Boolean(snow);
+
   const resolvedRoot = resolveRootPath(rootDir);
   let fingerprint = precomputedFingerprint;
   if (cacheFile && fingerprint === undefined) {
-    const cached = readHotPayloadCache({ resolvedRoot, avatar, shift, i18n, snow, i18nOverride, cacheFile });
+    const cached = readHotPayloadCache({
+      resolvedRoot,
+      avatar: effectiveAvatar,
+      shift: effectiveShift,
+      i18n: effectiveI18n,
+      i18nOnly: effectiveI18nOnly,
+      snow: effectiveSnow,
+      i18nOverride,
+      cacheFile,
+    });
     fingerprint = cached.fingerprint;
     if (cached.payload) {
       return cached.payload;
     }
   }
 
-  const assets = loadThemeAssets(resolvedRoot, { includeAvatar: Boolean(avatar) });
+  const version = readPackageVersion(resolvedRoot);
+  const i18nDict = effectiveI18n
+    ? loadI18nDictionary({ rootDir: resolvedRoot, overridePath: i18nOverride }).dict
+    : null;
+  if (effectiveI18nOnly) {
+    const script = buildInjectScript('', {
+      enableTheme: false,
+      i18nOnly: true,
+      avatar: false,
+      shift: false,
+      i18n: true,
+      i18nDict,
+      snow: false,
+      version,
+    });
+    const payload = { css: '', fastCss: '', script, fastScript: '', version, fromCache: false };
+    if (cacheFile) writePayloadCache(cacheFile, fingerprint, payload);
+    return payload;
+  }
+
+  const assets = loadThemeAssets(resolvedRoot, { includeAvatar: effectiveAvatar });
   const css = buildThemeCss({ rootDir: resolvedRoot, assets });
   const fastCss = buildFastCss({ rootDir: resolvedRoot });
-  const version = readPackageVersion(resolvedRoot);
-  const i18nDict = i18n ? loadI18nDictionary({ rootDir: resolvedRoot, overridePath: i18nOverride }).dict : null;
   const script = buildInjectScript(css, {
-    avatarDataUri: avatar ? assets.avatar.dataUri : '',
-    avatar,
-    shift,
-    i18n,
+    enableTheme: true,
+    avatarDataUri: effectiveAvatar ? assets.avatar.dataUri : '',
+    avatar: effectiveAvatar,
+    shift: effectiveShift,
+    i18n: effectiveI18n,
     i18nDict,
-    snow,
+    snow: effectiveSnow,
     version,
   });
-  const fastScript = fastCss ? buildFastPaintScript(fastCss, { shift, snow, version }) : '';
+  const fastScript = fastCss ? buildFastPaintScript(fastCss, { shift: effectiveShift, snow: effectiveSnow, version }) : '';
 
   const payload = { css, fastCss, script, fastScript, version, fromCache: false };
   if (cacheFile) writePayloadCache(cacheFile, fingerprint, payload);
@@ -173,6 +208,7 @@ export async function injectOnce(options = {}) {
     avatar = true,
     shift = true,
     i18n = false,
+    i18nOnly = false,
     snow = true,
     i18nOverride,
     fetchImpl,
@@ -188,7 +224,15 @@ export async function injectOnce(options = {}) {
     return { port: targetPort, injectedCount: 0, ...pageResults() };
   }
 
-  const { script, version } = prepareRuntimePayload({ rootDir, avatar, shift, i18n, snow, i18nOverride });
+  const { script, version } = prepareRuntimePayload({
+    rootDir,
+    avatar,
+    shift,
+    i18n,
+    i18nOnly,
+    snow,
+    i18nOverride,
+  });
   const escapedScript = JSON.stringify(script);
   const orderedResults = [];
   const orderedFailures = [];
@@ -223,8 +267,9 @@ export async function injectOnce(options = {}) {
   if (failures.length === pages.length) {
     throw new Error(`全部 ${failures.length} 个页面注入失败：${failures.map((f) => f.error).join('；')}`);
   }
+  const modeLabel = i18nOnly ? '纯离线中文汉化（不覆盖主题）' : '主题';
   logger.log(
-    `[冬雪莲 v${version}] 已向 ${results.length} 个 Antigravity 页面注入主题（端口 ${targetPort}）${skippedCount ? `，跳过 ${skippedCount} 个页面` : ''}${failures.length ? `，${failures.length} 个页面失败` : ''}。`,
+    `[冬雪莲 v${version}] 已向 ${results.length} 个 Antigravity 页面注入${modeLabel}（端口 ${targetPort}）${skippedCount ? `，跳过 ${skippedCount} 个页面` : ''}${failures.length ? `，${failures.length} 个页面失败` : ''}。`,
   );
   return { port: targetPort, injectedCount: results.length, ...report };
 }

@@ -652,6 +652,9 @@ export function getAppAsarStatus(options = {}) {
  * @param {object} [options]
  */
 export async function patchAppAsar(options = {}) {
+  if (options.i18nOnly === true) {
+    throw new Error('--i18n-only 暂不支持 patch-app 安装包直注模式，请改用 npm run watch -- --i18n-only 或 npm run inject -- --i18n-only');
+  }
   const resolvedRoot = resolveRootPath(options.rootDir);
   const logger = options.logger ?? console;
   const avatar = options.avatar !== false;

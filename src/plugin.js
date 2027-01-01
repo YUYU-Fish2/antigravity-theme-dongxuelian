@@ -990,6 +990,9 @@ function writePrivateJson(path, value) {
  * @param {boolean} [options.patchAgySwitch=true] 设为 false 单独关闭 agy-switch 改造和自愈。
  */
 export async function installPlugin(options = {}) {
+  if (options.i18nOnly === true) {
+    throw new Error('--i18n-only 暂不支持 install-plugin 旧版 Sidecar 模式，请改用 npm run watch -- --i18n-only 或 npm run inject -- --i18n-only');
+  }
   const rootDir = resolve(resolveRootPath(options.rootDir));
   const home = options.home || homedir();
   const env = options.env || process.env;

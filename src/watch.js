@@ -33,6 +33,8 @@ const DEFAULT_I18N_PATH = 'assets/i18n/zh-CN.json';
 const DEFAULT_OVERRIDE_PATH = 'user/i18n.override.json';
 const THEME_PRESENT_EXPRESSION =
   "typeof window.__dxlCleanup === 'function' && !!document.getElementById('dxl-antigravity-theme')?.getAttribute('data-dxl-css-sig')";
+const I18N_ONLY_PRESENT_EXPRESSION =
+  "typeof window.__dxlCleanup === 'function' && window.__dxlMode === 'i18n-only'";
 const ROLLBACK_FAST_EXPRESSION =
   "(() => { const s = document.getElementById('dxl-antigravity-theme'); if (!s || s.getAttribute('data-dxl-css-sig') || s.getAttribute('data-dxl-fast') !== 'true') return false; if (typeof window === 'object' && window && window.__dxlEnterTimer) { try { clearTimeout(window.__dxlEnterTimer); } catch {} delete window.__dxlEnterTimer; } s.remove(); const h = document.documentElement; if (h) { h.removeAttribute('data-dxl-theme'); h.removeAttribute('data-dxl-shift'); h.removeAttribute('data-dxl-snow'); h.removeAttribute('data-dxl-entering'); h.removeAttribute('data-dxl-entered'); } return true; })()";
 
@@ -84,7 +86,17 @@ function statFingerprint(filePath) {
   }
 }
 
-export function computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, snow = true, i18nOverride }) {
+export function computePayloadFingerprint({
+  resolvedRoot,
+  avatar,
+  shift,
+  i18n,
+  i18nOnly = false,
+  snow = true,
+  i18nOverride,
+}) {
+  const effectiveI18nOnly = Boolean(i18nOnly);
+  const effectiveI18n = effectiveI18nOnly ? true : Boolean(i18n);
   const overridePath =
     typeof i18nOverride === 'string' && i18nOverride.trim()
       ? resolve(process.cwd(), i18nOverride.trim())
@@ -93,7 +105,7 @@ export function computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, s
   for (const rel of PAYLOAD_FINGERPRINT_FILES) {
     files[rel] = statFingerprint(join(resolvedRoot, rel));
   }
-  if (i18n) {
+  if (effectiveI18n) {
     files[DEFAULT_I18N_PATH] = statFingerprint(join(resolvedRoot, DEFAULT_I18N_PATH));
     files[DEFAULT_OVERRIDE_PATH] = statFingerprint(join(resolvedRoot, DEFAULT_OVERRIDE_PATH));
     if (overridePath) {
@@ -101,12 +113,13 @@ export function computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, s
     }
   }
   return JSON.stringify({
-    cacheFormatVersion: 4,
+    cacheFormatVersion: 5,
     resolvedRoot,
-    avatar: Boolean(avatar),
-    shift: Boolean(shift),
-    i18n: Boolean(i18n),
-    snow: Boolean(snow),
+    avatar: effectiveI18nOnly ? false : Boolean(avatar),
+    shift: effectiveI18nOnly ? false : Boolean(shift),
+    i18n: effectiveI18n,
+    i18nOnly: effectiveI18nOnly,
+    snow: effectiveI18nOnly ? false : Boolean(snow),
     overridePath,
     files,
   });
@@ -152,9 +165,26 @@ function readOptionalFastScript(cacheFile, cached) {
  * @param {object} params
  * @returns {{ fingerprint: string, fastScript: string, version: string|null }}
  */
-export function readHotFastPayloadCache({ resolvedRoot, avatar, shift, i18n, snow = true, i18nOverride, cacheFile }) {
-  const fingerprint = computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, snow, i18nOverride });
-  if (!cacheFile || !existsSync(cacheFile)) {
+export function readHotFastPayloadCache({
+  resolvedRoot,
+  avatar,
+  shift,
+  i18n,
+  i18nOnly = false,
+  snow = true,
+  i18nOverride,
+  cacheFile,
+}) {
+  const fingerprint = computePayloadFingerprint({
+    resolvedRoot,
+    avatar,
+    shift,
+    i18n,
+    i18nOnly,
+    snow,
+    i18nOverride,
+  });
+  if (i18nOnly || !cacheFile || !existsSync(cacheFile)) {
     return { fingerprint, fastScript: '', version: null };
   }
   try {
@@ -174,9 +204,20 @@ export function readHotFastPayloadCache({ resolvedRoot, avatar, shift, i18n, sno
  * @param {object} params
  * @returns {{ fingerprint: string, payload: { css: string, script: string, fastScript: string, version: string, fromCache: true } | null }}
  */
-export function readHotPayloadCache({ resolvedRoot, avatar, shift, i18n, snow = true, i18nOverride, cacheFile, precomputedFingerprint }) {
+export function readHotPayloadCache({
+  resolvedRoot,
+  avatar,
+  shift,
+  i18n,
+  i18nOnly = false,
+  snow = true,
+  i18nOverride,
+  cacheFile,
+  precomputedFingerprint,
+}) {
   const fingerprint =
-    precomputedFingerprint ?? computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, snow, i18nOverride });
+    precomputedFingerprint ??
+    computePayloadFingerprint({ resolvedRoot, avatar, shift, i18n, i18nOnly, snow, i18nOverride });
   if (!cacheFile || !existsSync(cacheFile)) {
     return { fingerprint, payload: null };
   }
@@ -511,10 +552,11 @@ export async function startWatch(options = {}) {
     portFile = getPortFilePath(),
     pidFile = join(resolvedRoot, '.watch.pid'),
     payloadCacheFile,
-    avatar = true,
-    shift = true,
-    i18n = false,
-    snow = true,
+    avatar: rawAvatar = true,
+    shift: rawShift = true,
+    i18n: rawI18n = false,
+    i18nOnly: rawI18nOnly = false,
+    snow: rawSnow = true,
     i18nOverride,
     watchCoreAssets = true,
     cssDebounceMs = 150,
@@ -526,6 +568,12 @@ export async function startWatch(options = {}) {
     onWaitError,
     onPidWritten,
   } = options;
+  const i18nOnly = Boolean(rawI18nOnly);
+  const avatar = i18nOnly ? false : Boolean(rawAvatar);
+  const shift = i18nOnly ? false : Boolean(rawShift);
+  const i18n = i18nOnly ? true : Boolean(rawI18n);
+  const snow = i18nOnly ? false : Boolean(rawSnow);
+  const presentExpression = i18nOnly ? I18N_ONLY_PRESENT_EXPRESSION : THEME_PRESENT_EXPRESSION;
 
   let compilerPromise = null;
   const loadCompiler = () => (compilerPromise ??= import('./runner.js'));
@@ -539,6 +587,7 @@ export async function startWatch(options = {}) {
         avatar,
         shift,
         i18n,
+        i18nOnly,
         snow,
         i18nOverride,
         cacheFile: payloadCacheFile,
@@ -555,6 +604,7 @@ export async function startWatch(options = {}) {
       avatar,
       shift,
       i18n,
+      i18nOnly,
       snow,
       i18nOverride,
       cacheFile: payloadCacheFile,
@@ -818,7 +868,7 @@ export async function startWatch(options = {}) {
         entry.needsCheck = false;
       }
       await mapWithConcurrency(checks, 4, async ([pageId, entry]) => {
-        const present = await entry.session.evaluate(THEME_PRESENT_EXPRESSION).catch(() => false);
+        const present = await entry.session.evaluate(presentExpression).catch(() => false);
         if (!present && attached.get(pageId) === entry) needDocRetry.push([pageId, entry]);
       });
       const unattached = pages.filter((page) => !attached.has(page.id));
@@ -843,6 +893,7 @@ export async function startWatch(options = {}) {
             avatar,
             shift,
             i18n,
+            i18nOnly,
             snow,
             i18nOverride,
             cacheFile: payloadCacheFile,
@@ -1260,7 +1311,7 @@ export async function startWatch(options = {}) {
   };
 
   const watchCandidates = [];
-  if (watchCoreAssets) {
+  if (watchCoreAssets && !i18nOnly) {
     watchCandidates.push(join(resolvedRoot, 'src', 'theme.css'));
   }
   if (i18n) {
@@ -1392,12 +1443,14 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     avatar: true,
     shift: true,
     i18n: false,
+    i18nOnly: false,
     snow: true,
     i18nOverride: undefined,
     daemon: false,
     ifNotRunning: false,
     help: false,
   };
+  let seenNoI18n = false;
 
   const validateNonEmptyPath = (value, message) => {
     const trimmed = typeof value === 'string' ? value.trim() : '';
@@ -1440,10 +1493,20 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     }
     if (arg === '--i18n') {
       options.i18n = true;
+      seenNoI18n = false;
+      continue;
+    }
+    if (arg === '--i18n-only') {
+      options.i18nOnly = true;
+      options.i18n = true;
+      options.avatar = false;
+      options.shift = false;
+      options.snow = false;
       continue;
     }
     if (arg === '--no-i18n') {
       options.i18n = false;
+      seenNoI18n = true;
       continue;
     }
     if (arg === '--no-snow') {
@@ -1494,6 +1557,16 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     throw new Error(`未知参数：${arg}。可使用 --help 查看帮助。`);
   }
 
+  if (options.i18nOnly) {
+    if (seenNoI18n) {
+      throw new Error('--i18n-only 不能与 --no-i18n 同时使用');
+    }
+    options.i18n = true;
+    options.avatar = false;
+    options.shift = false;
+    options.snow = false;
+  }
+
   return options;
 }
 
@@ -1521,6 +1594,7 @@ export function formatUsage(commandName = 'inject') {
     '  --no-avatar               不注入侧边栏 24px 冬雪莲头像徽标',
     '  --no-shift                关闭对话流居中阅读偏移微调',
     '  --i18n                    开启离线简体中文汉化（默认关闭，Antigravity 2.43+ 已内置官方中文）',
+    '  --i18n-only               仅开启离线简体中文汉化，不注入旧版主题/头像/雪花/偏移（仅支持 inject/watch/install-theme，可与原生主题共存）',
     '  --no-i18n                 显式关闭离线简体中文汉化（若已汉化则自动还原原文）',
     '  --no-snow                 关闭窗外微雪与输入框暖纸雪脊/霜息效果',
     '  --i18n-override <路径>    指定额外的用户覆盖词典 JSON 文件',
@@ -1724,6 +1798,12 @@ export async function runCli(commandName, action, argv = process.argv.slice(2)) 
 
   if (parsed.help) {
     console.log(formatUsage(commandName));
+    return;
+  }
+
+  if (parsed.i18nOnly && !['inject', 'watch', 'install'].includes(commandName)) {
+    reportFatal(`[冬雪莲] 参数错误：--i18n-only 仅支持 inject、watch 与 install-theme，暂不支持 ${commandName}。`);
+    process.exitCode = 1;
     return;
   }
 

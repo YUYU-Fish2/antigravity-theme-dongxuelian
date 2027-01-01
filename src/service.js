@@ -97,12 +97,14 @@ export function buildPowerShellEncodedCommand(script) {
  */
 export function normalizeInstallOptions(options = {}, cwd = process.cwd()) {
   const overrideRaw = typeof options.i18nOverride === 'string' ? templateValue(options.i18nOverride).trim() : '';
+  const i18nOnly = options.i18nOnly === true;
   return {
     port: options.port !== undefined && options.port !== null ? Number(templateValue(options.port)) : undefined,
-    avatar: options.avatar !== false,
-    shift: options.shift !== false,
-    i18n: options.i18n === true,
-    snow: options.snow !== false,
+    avatar: i18nOnly ? false : options.avatar !== false,
+    shift: i18nOnly ? false : options.shift !== false,
+    i18n: i18nOnly ? true : options.i18n === true,
+    i18nOnly,
+    snow: i18nOnly ? false : options.snow !== false,
     i18nOverride: overrideRaw ? resolve(cwd, overrideRaw) : undefined,
   };
 }
@@ -121,17 +123,21 @@ export function buildWatchDaemonArgs(options = {}, { includeIfNotRunning = true 
   if (options.port !== undefined && options.port !== null) {
     args.push('--port', templateValue(options.port));
   }
-  if (options.avatar === false) {
-    args.push('--no-avatar');
-  }
-  if (options.shift === false) {
-    args.push('--no-shift');
-  }
-  if (options.i18n === true) {
-    args.push('--i18n');
-  }
-  if (options.snow === false) {
-    args.push('--no-snow');
+  if (options.i18nOnly === true) {
+    args.push('--i18n-only');
+  } else {
+    if (options.avatar === false) {
+      args.push('--no-avatar');
+    }
+    if (options.shift === false) {
+      args.push('--no-shift');
+    }
+    if (options.i18n === true) {
+      args.push('--i18n');
+    }
+    if (options.snow === false) {
+      args.push('--no-snow');
+    }
   }
   if (options.i18nOverride) {
     args.push('--i18n-override', templateValue(options.i18nOverride));
@@ -770,6 +776,7 @@ export async function installTheme(options = {}) {
     avatar: normalizedOptions.avatar,
     shift: normalizedOptions.shift,
     i18n: normalizedOptions.i18n,
+    i18nOnly: normalizedOptions.i18nOnly,
     snow: normalizedOptions.snow,
     i18nOverride: normalizedOptions.i18nOverride,
     cacheFile: join(paths.runtimeDir, 'payload-cache.json'),
