@@ -1,0 +1,56 @@
+{
+  "id": "dongxuelian-light",
+  "label": "冬雪莲 · Dongxuelian",
+  "mode": "light",
+  "seeds": {
+    "background": "#FCF5EC",
+    "foreground": "#394757",
+    "primary": "#55667D",
+    "primaryForeground": "#FFFFFF",
+    "codeForeground": "#394757",
+    "sidebar": "#FCF5EC",
+    "card": "#FCF5EC",
+    "homeGlow": "#FCF5EC00",
+    "border": "#464C5415",
+    "cardBorder": "#464C541F",
+    "link": "#4A5C72",
+    "success": "#206647",
+    "warning": "#884D0A",
+    "error": "#A22E46",
+    "sidebarStrong": "#ECE7E0",
+    "cardStrong": "#FEFAF5",
+    "borderStrong": "#425876BE",
+    "cardBorderStrong": "#415572CE"
+  },
+  "syntax": {
+    "comment": "#505A6D",
+    "punctuation": "#3F485A",
+    "property": "#006478",
+    "deleted": "#A32C40",
+    "inserted": "#1D683F",
+    "tag": "#9B3567",
+    "constant": "#773B95",
+    "number": "#923F08",
+    "string": "#47671D",
+    "attrName": "#795718",
+    "builtin": "#006553",
+    "operator": "#924038",
+    "variable": "#303954",
+    "attrValue": "#31533D",
+    "keyword": "#6337AB",
+    "function": "#2259AD",
+    "className": "#005456",
+    "regex": "#933389"
+  },
+  "wallpapers": {
+    "home": {
+      "src": "assets/lake-light.svg"
+    },
+    "chat": {
+      "src": "assets/window-light.svg"
+    },
+    "chatColumn": {
+      "src": "assets/reading-light.svg"
+    }
+  }
+}

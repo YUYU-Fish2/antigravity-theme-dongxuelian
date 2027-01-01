@@ -1,0 +1,51 @@
+{
+  // 湖畔夜读 · 靛青纸面与暖灰白正文
+  "id": "dongxuelian-dark",
+  "label": "冬雪莲 · Dongxuelian",
+  "mode": "dark",
+  "seeds": {
+    "background": "#10121C",
+    "foreground": "#D6D5D3",
+    "primary": "#A0B6D9",
+    "primaryForeground": "#10121C",
+    "codeForeground": "#CFD9E9",
+    "sidebar": "#131625",
+    "card": "#1B1F2D",
+    "homeGlow": "#DDC0930D",
+    "border": "#A0B6D926",
+    "cardBorder": "#A0B6D936",
+    "link": "#AFCAEC",
+    "success": "#93CFBB",
+    "warning": "#DDC093",
+    "error": "#EFA49C",
+    "sidebarStrong": "#0B0D17",
+    "cardStrong": "#252A3A",
+    "borderStrong": "#859FCCBD",
+    "cardBorderStrong": "#91ABD4BD"
+  },
+  "syntax": {
+    "comment": "#9DAFC8",
+    "punctuation": "#C3CEDE",
+    "property": "#78D4E6",
+    "deleted": "#FF8D98",
+    "inserted": "#71DB99",
+    "tag": "#FF9BC8",
+    "constant": "#DFB1FF",
+    "number": "#FFB66B",
+    "string": "#AFDC86",
+    "attrName": "#F3D388",
+    "builtin": "#5FDEBE",
+    "operator": "#F7A89B",
+    "variable": "#E2E7F2",
+    "attrValue": "#9ED5AB",
+    "keyword": "#C09AFF",
+    "function": "#83BAFF",
+    "className": "#77E1D7",
+    "regex": "#F395E4"
+  },
+  "wallpapers": {
+    "home": { "src": "assets/lake-dark.svg" },
+    "chat": { "src": "assets/window-dark.svg" },
+    "chatColumn": { "src": "assets/reading-dark.svg" }
+  }
+}

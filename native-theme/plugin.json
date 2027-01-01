@@ -1,0 +1,11 @@
+{
+  "name": "dongxuelian-native",
+  "displayName": "冬雪莲 · 雪国列车",
+  "version": "4.3.0",
+  "description": "浅色对话页随窗格宽度切换两幅雪国列车插画。小窗抱书看雪，宽屏摊开速写本。首页沿用暖纸花笺，夜间沿用湖畔夜读。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "YUYU-Fish2"
+  },
+  "repository": "https://github.com/YUYU-Fish2/antigravity-theme-dongxuelian"
+}

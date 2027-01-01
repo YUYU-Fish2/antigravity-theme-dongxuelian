@@ -192,6 +192,9 @@ test('正式 Sidecar 使用部署副本，显式热读才随开发目录变化�
     page.evaluations.length = 0;
     const worker = new Worker(`
       const { parentPort, workerData } = require('node:worker_threads');
+      // Windows 下 Worker 的 homedir() 沿用主进程目录。仅在该线程中指向临时配置。
+      require('node:os').homedir = () => process.env.HOME;
+      require('node:module').syncBuiltinESMExports();
       import(workerData).then(() => parentPort.once('message', () => process.emit('SIGTERM')));
     `, {
       eval: true, workerData: pathToFileURL(paths.sidecarEntryFile).href,
